@@ -19,6 +19,7 @@ A personal collection of Claude Code agent skills and MCP servers, can be used w
 | [script-writer](./skills/script-writer/SKILL.md) | `/script-writer`, `/write-a-script` | Script-writer that drafts presentations, essays, emails, and slides using only the cognitive and persuasive heuristics from Patrick Winston's "How to Speak" lecture. |
 | [teach-me](./skills/teach-me/SKILL.md) | `/teach-me` | Teach the user a new skill or concept within this workspace. Stateful — the user's learning state persists across sessions and is tracked in workspace files. |
 | [context-pack](./skills/context-pack/SKILL.md) | `/context-pack`, `/handoff` | Compact the current conversation into a handoff document so a fresh agent can continue the work in the next session. |
+| [lab-result-interpreter](./skills/lab-result-interpreter/SKILL.md) | `/lab-result-interpreter`, `/interpret-labs` | Educational clinical lab interpreter & SI/US unit converter (`HbA1c`, `CKD-EPI 2021 eGFR`, `FIB-4`, `Sampson-NIH 2020 lipids`, `HOMA-IR`, `CBC`, `TSH/FT4`, `REACH-B/mPAGE-B`) backed by [Health Vietnam](https://github.com/healthvietnam/healthvietnam.com)'s zero-auth Remote MCP (`CC BY 4.0`, Zero-PHI). |
 
 ## MCP Servers
 
@@ -52,6 +53,7 @@ npx skills@latest add kambleakash0/agent-skills/skills/domain-glossary
 npx skills@latest add kambleakash0/agent-skills/skills/script-writer
 npx skills@latest add kambleakash0/agent-skills/skills/teach-me
 npx skills@latest add kambleakash0/agent-skills/skills/context-pack
+npx skills@latest add kambleakash0/agent-skills/skills/lab-result-interpreter
 ```
 
 ## Skill Format
