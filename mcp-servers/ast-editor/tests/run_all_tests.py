@@ -3150,8 +3150,7 @@ def test_tool_schemas():
         "PASS" if facing <= 40000 else f"FAIL: {facing} characters",
         "PASS",
     )
-    # AST-EDITOR.md is the short guide many users load into every session;
-    # the README is the full reference.
+    # AST-EDITOR.md is the short guide many users load into every session.
     with open(os.path.join(TESTS_DIR, "..", "AST-EDITOR.md"), encoding="utf-8") as f:
         guide_size = len(f.read())
     check(

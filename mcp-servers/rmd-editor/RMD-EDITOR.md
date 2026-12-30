@@ -1,6 +1,6 @@
 # RMD Editor MCP Server
 
-When working with `.rmd` R Markdown files, do NOT use the generic `edit` or `write` tool. Use the `rmd-editor` MCP server instead. It exposes 24 tools for creating, editing, and running R Markdown documents. Pass absolute file paths. The README (https://github.com/kambleakash0/agent-skills/tree/main/mcp-servers/rmd-editor) has the full reference.
+When working with `.rmd` R Markdown files, do NOT use the generic `edit` or `write` tool. Use the `rmd-editor` MCP server instead. It exposes 24 tools for creating, editing, and running R Markdown documents. Pass absolute file paths.
 
 **Picking a tool — always start here:**
 
