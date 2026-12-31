@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import warnings
+from typing import Any
 
 from tree_sitter import Node
 
@@ -16,6 +17,7 @@ from ast_editor.parser import (
     DEFAULT_EXPORT_KINDS,
     JS_FUNCTION_VALUES,
     ApplierError,
+    Candidate,
     Target,
     TreeSitterParser,
     c_name,
@@ -522,7 +524,7 @@ def _unquote(text: str) -> str:
     return text
 
 
-def _natural(text: str) -> list:
+def _natural(text: str) -> list[int | str]:
     """`text` split for a natural sort, as isort and ruff sort: its runs of
     digits as numbers, the text between them as text ('a9' before 'a10')."""
     return [
@@ -539,7 +541,7 @@ def _name_type(name: str) -> int:
     return 1 if name[:1].isupper() else 2
 
 
-def _sorted_index(keys: list[tuple], new: tuple) -> int | None:
+def _sorted_index(keys: list[tuple[Any, ...]], new: tuple[Any, ...]) -> int | None:
     """Where an item whose sort keys are `new` goes among items whose sort
     keys are `keys`: each a tuple of keys, one per order the items may
     follow, the first one preferred. In the first order the items follow,
@@ -1141,7 +1143,7 @@ class Applier:
             and parent.start_byte == node.start_byte
         )
 
-    def _symbol_span(self, node):
+    def _symbol_span(self, node) -> tuple[Node, Node]:
         """
         The first and last nodes of a symbol's source as written, for the
         edits that take a whole symbol (read_symbol, replace_function,
@@ -1194,11 +1196,13 @@ class Applier:
                 and not self.parser.source_bytes[node.end_byte : end.start_byte].strip()
             ):
                 # A member class is a field_declaration of its own with its `;`.
+                outer = node.parent
                 if (
-                    node.parent.type == "field_declaration"
-                    and node.parent.child_count == 2
+                    outer is not None
+                    and outer.type == "field_declaration"
+                    and outer.child_count == 2
                 ):
-                    return node.parent, node.parent
+                    return outer, outer
                 return node, end
             return node, node
         if self.parser.ext == ".rb":
@@ -1622,7 +1626,7 @@ class Applier:
         # is not part of it, so it stays unless the content ends with it.
         code = [i for i, line in enumerate(content_lines) if line.strip()]
         if (
-            separator is not None
+            isinstance(separator, Node)
             and code
             and separator.start_point[0] == last.end_point[0]
             and not drop
@@ -1634,7 +1638,8 @@ class Applier:
         # stays after the content unless the content ends with a comment.
         end = (
             separator
-            if separator is not None and separator.start_point[0] == last.end_point[0]
+            if isinstance(separator, Node)
+            and separator.start_point[0] == last.end_point[0]
             else last
         )
         trailing, trailing_row = self._trailing_comment(end)
@@ -1809,6 +1814,8 @@ class Applier:
                 pos += 1
                 continue
             node = root.descendant_for_byte_range(pos, pos + 1)
+            # The root spans the whole source, so a byte inside it has a node.
+            assert node is not None
             if "comment" in node.type:
                 pos = max(node.end_byte, pos + 1)
             else:
@@ -2086,7 +2093,10 @@ class Applier:
             node.type in ("lexical_declaration", "variable_declaration")
             and ext in _JS_EXTS
         ):
-            declarator = self.parser.declared_name(node, leaf).parent
+            # The target found `node` by this name, whose parent is its declarator.
+            declared = self.parser.declared_name(node, leaf)
+            assert declared is not None and declared.parent is not None
+            declarator = declared.parent
             value = declarator.child_by_field_name("value")
             if value is not None:
                 return value.start_byte, value.end_byte, ""
@@ -2133,7 +2143,9 @@ class Applier:
             node.type in ("field_declaration", "constant_declaration")
             and ext == ".java"
         ):
-            declarator = self.parser.declared_name(node, leaf).parent
+            declared = self.parser.declared_name(node, leaf)
+            assert declared is not None and declared.parent is not None
+            declarator = declared.parent
             value = declarator.child_by_field_name("value")
             if value is not None:
                 return value.start_byte, value.end_byte, ""
@@ -2143,6 +2155,7 @@ class Applier:
             if (
                 node.type in _C_TYPE_SPECIFIERS
                 and self.parser.parse_target(target).keyword is None
+                and unit is not None
                 and unit.type in ("declaration", "field_declaration")
                 and unit.child_by_field_name("type") == node
                 and self.parser.declared_name(unit, leaf) is not None
@@ -2157,6 +2170,7 @@ class Applier:
                 after = node.child_by_field_name(
                     "parameters"
                 ) or node.child_by_field_name("name")
+                assert after is not None  # a macro always has a name
                 return after.end_byte, after.end_byte, " "
             if node.type in (
                 "declaration",
@@ -2212,6 +2226,8 @@ class Applier:
         none. A C++ field's declarators and default values are children of
         the field itself, in turn."""
         name = self.parser.declared_name(node, self.parser.target_leaf(target))
+        # The target found `node` by this declared name.
+        assert name is not None
         declarator = name
         while declarator.parent is not None and declarator.parent != node:
             declarator = declarator.parent
@@ -2371,7 +2387,7 @@ class Applier:
             end_line = block_node.end_point[0]
         code_end = end_line
         clause = self._ruby_clause(block_node)
-        if clause is not None:
+        if block_node is not None and clause is not None:
             # A Ruby method's rescue, else and ensure clauses stay, unless the
             # content has clauses of its own: the body is the code before
             # them, or the lines between the signature and them when there is
@@ -2824,7 +2840,7 @@ class Applier:
             and not src[prev.end_byte : start].strip()
             and (not after or following is None or not following.is_named)
         )
-        if takes_prev:
+        if takes_prev and prev is not None:
             start = prev.start_byte
         if not after:
             line_end = src.find(b"\n", end)
@@ -3091,6 +3107,8 @@ class Applier:
         like one it removed or added keeps its own break.
         """
         breaks = self.parser.line_breaks
+        # Only called for a file that mixes CRLF and LF (_write_text).
+        assert breaks is not None
         old = self.parser.source_code.split("\n")[: len(breaks)]
         new = text.split("\n")
         rest = new.pop()
@@ -3288,6 +3306,9 @@ class Applier:
         ):
             problem = self._describe_syntax_error(bad, new_bytes)
         else:
+            # stdlib is None only for a file that is neither .py nor .json,
+            # which also parsed cleanly before, so the branch above took it.
+            assert stdlib is not None
             problem = stdlib[1]
         raise ApplierError(
             f"Edit refused: the result would have a syntax error at {problem}. "
@@ -3484,12 +3505,12 @@ class Applier:
             code = code[1:]
         return bool(code)
 
-    def _import_groups(self, nodes, is_import) -> list[list]:
+    def _import_groups(self, nodes, is_import) -> list[list[Node]]:
         """The groups of imports among `nodes` (the top-level nodes, or the
         specs of a Go import block) for add_import: the runs of the nodes
         that `is_import` takes for imports that no blank line or other code
         separates (comments may)."""
-        groups: list[list] = []
+        groups: list[list[Node]] = []
         code = False
         for node in nodes:
             if not is_import(node):
@@ -3504,7 +3525,9 @@ class Applier:
             code = False
         return groups
 
-    def _import_place(self, groups: list[list], import_text: str) -> tuple[list, int]:
+    def _import_place(
+        self, groups: list[list[Node]], import_text: str
+    ) -> tuple[list[Node], int]:
         """
         The group of imports (_import_groups) that add_import puts
         `import_text` in, and its index there. It goes in a group that
@@ -3569,7 +3592,9 @@ class Applier:
         group, group_infos = groups[best], infos[best]
         index = None
         if all(info is not None for info in group_infos):
-            index = _sorted_index([info[2] for info in group_infos], keys)
+            index = _sorted_index(
+                [info[2] for info in group_infos if info is not None], keys
+            )
         if index is None:
             index = len(group)
         # Nothing goes between cgo's import "C" and its preamble, the
@@ -3577,8 +3602,8 @@ class Applier:
         while (
             self.parser.ext == ".go"
             and index < len(group)
-            and group_infos[index] is not None
-            and group_infos[index][0] == "C"
+            and (current := group_infos[index]) is not None
+            and current[0] == "C"
         ):
             index += 1
         futures = [
@@ -3770,7 +3795,7 @@ class Applier:
             return text(method), path.split("/"), (path,)
         return None
 
-    def _import_line(self, group: list, index: int) -> int:
+    def _import_line(self, group: list[Node], index: int) -> int:
         """The line add_import writes an import on to put it at `index` in
         `group` (_import_place): above group[index] and the comments right
         above it that go with it (_comments_above: above the group's first
@@ -4352,7 +4377,7 @@ class Applier:
     def _insert_entry(
         self,
         container,
-        entries: list,
+        entries: list[Node],
         entry: str,
         *,
         expand_empty: bool,
@@ -4502,7 +4527,7 @@ class Applier:
             new_bytes = new_bytes[:start] + text.encode("utf-8") + new_bytes[end:]
         self._write_bytes(new_bytes)
 
-    def _one_per_line(self, entries: list) -> bool:
+    def _one_per_line(self, entries: list[Node]) -> bool:
         """Whether a container's `entries` are written one per line: two or
         more, each on a line of its own, the last one first on its line (the
         first may follow the opening bracket, as in a list aligned under its
@@ -4542,13 +4567,17 @@ class Applier:
             f"with target {quoted(value_target)} to change its value."
         )
 
-    def _delete_entry(self, container, entries: list, idx: int) -> None:
+    def _delete_entry(self, container, entries: list[Node], idx: int) -> None:
         """Delete entries[idx] from a delimited container, as _entry_deleted
         says, and write the file."""
         self._write_bytes(self._entry_deleted(container, entries, idx))
 
     def _entry_deleted(
-        self, container, entries: list, idx: int, count: int = 1
+        self,
+        container,
+        entries: list[Node] | list[Node | _Span],
+        idx: int,
+        count: int = 1,
     ) -> bytes:
         """
         The source with entries[idx] deleted from a brace-, bracket- or
@@ -5119,7 +5148,9 @@ class Applier:
             stack.extend(node.children)
         return "'" if counts["'"] > counts['"'] else '"'
 
-    def _toml_key_taken(self, root, parent_target: str, pairs: list, key: str) -> bool:
+    def _toml_key_taken(
+        self, root, parent_target: str, pairs: list[Node], key: str
+    ) -> bool:
         """Whether `key` is already defined in a TOML table (or the root): as
         one of its keys, as the start of a dotted key (`key.x = 1`), or as a
         sub-table header (`[parent.key]`, `[[parent.key]]`). A dotted key
@@ -5159,6 +5190,8 @@ class Applier:
         root = self.parser.tree.root_node
         key_text = self._toml_key_source(key)
         inline = None
+        pairs: list[Node] = []
+        top_pairs: list[Node] = []
         insert_line = 0
         indent = ""
         if parent_target:
@@ -5332,6 +5365,7 @@ class Applier:
         # JSON objects, YAML flow mappings and TOML inline tables are cut
         # like brace-delimited literals, keeping the inline style.
         parent = pair.parent
+        assert parent is not None  # a config pair always sits in a container
         if ext == ".json" or parent.type in ("flow_mapping", "inline_table"):
             if parent.type == "flow_mapping":
                 entries = self.parser.yaml_entries(parent)
@@ -5444,7 +5478,7 @@ class Applier:
             node = inner[-1] if node.type == "type_assertion" else inner[0]
         return node
 
-    def _js_entries(self, obj_node) -> list:
+    def _js_entries(self, obj_node) -> list[Node]:
         """Entries of a JS/TS object literal (pairs, shorthand properties,
         methods, spreads), without the comments between them."""
         return [c for c in obj_node.named_children if "comment" not in c.type]
@@ -5714,6 +5748,7 @@ class Applier:
         with no code before it (a document's root) loses the item's lines.
         """
         before = seq
+        prev = None
         while before is not None:
             prev = before.prev_sibling
             while prev is not None and "comment" in prev.type:
@@ -5722,7 +5757,7 @@ class Applier:
                 break
             before = before.parent
         lines = self.lines[:start_line] + self.lines[end_line:]
-        if before is not None:
+        if prev is not None:
             row, column = prev.end_point
             line = lines[row]
             at = len(line.encode("utf-8")[:column].decode("utf-8"))
@@ -5835,7 +5870,7 @@ class Applier:
         return node
 
     def _insert_member(
-        self, class_target: str, node, body, content: str, at_end: bool
+        self, class_target: str, node, body: Node | None, content: str, at_end: bool
     ) -> str:
         """
         Insert content as a member of the class `node`, whose members `body`
@@ -5935,6 +5970,7 @@ class Applier:
                     insert_line = members[0].end_point[0] + 1
                     rest = members[1:]
                 else:
+                    assert body is not None  # only an empty Ruby class has none
                     insert_line = (
                         members[0].start_point[0] if members else body.start_point[0]
                     )
@@ -5944,12 +5980,13 @@ class Applier:
                     raise compact
                 if not members:
                     insert_line = end.start_point[0]
-                elif (
-                    not self._starts_line(members[0].start_byte)
-                    or body.end_point[0] >= end.start_point[0]
-                ):
-                    raise compact
                 else:
+                    assert body is not None  # members come from the body
+                    if (
+                        not self._starts_line(members[0].start_byte)
+                        or body.end_point[0] >= end.start_point[0]
+                    ):
+                        raise compact
                     insert_line = (
                         body.end_point[0] + 1 if at_end else members[0].start_point[0]
                     )
@@ -5970,6 +6007,7 @@ class Applier:
             return self._save()
 
         src = self.parser.source_bytes
+        assert body is not None  # only an empty Ruby class has none
         open_b, close_b = body.start_byte, body.end_byte - 1
         if src[open_b : open_b + 1] != b"{" or src[close_b : close_b + 1] != b"}":
             raise ApplierError(
@@ -6072,7 +6110,9 @@ class Applier:
                 # to a line of its own below the new method, an access label
                 # indented like the class's others (_label_indent).
                 end = (
-                    self._code_end(anchor) if separator is None else separator.end_byte
+                    separator.end_byte
+                    if isinstance(separator, Node)
+                    else self._code_end(anchor)
                 )
                 following = next((m for m in members if m.start_byte >= end), None)
                 lead = indent
@@ -6443,14 +6483,16 @@ class Applier:
         indentation plus one indent unit of the file, or of the language when
         no line in the file is indented.
         """
+        # _own_line_indent's fallback: no indentation holds a line break.
+        none = "\n"
         indent = self._own_line_indent(
-            [m for m in members if not self._is_aside(m)], None
+            [m for m in members if not self._is_aside(m)], none
         )
-        if indent is None:
+        if indent == none:
             indent = self._own_line_indent(
-                [m for m in members if m.type != "access_specifier"], None
+                [m for m in members if m.type != "access_specifier"], none
             )
-        if indent is None:
+        if indent == none:
             default = {".py": "    ", ".java": "    ", ".go": "\t"}.get(
                 self.parser.ext, "  "
             )
@@ -6478,7 +6520,9 @@ class Applier:
         for prev, cur in zip(code, code[1:]):
             if not self._is_method(cur, method_types):
                 continue
-            start = self._symbol_span(cur)[0].start_point[0]
+            first = self._symbol_span(cur)[0]
+            assert first is not None  # a symbol's span starts at a node
+            start = first.start_point[0]
             if any(
                 not line.strip() for line in self.lines[prev.end_point[0] + 1 : start]
             ):
@@ -6523,7 +6567,7 @@ class Applier:
                 )
             )
 
-        def inner(block) -> list:
+        def inner(block) -> list[Node]:
             # The members in a preprocessor block's branches, nested ones too.
             found = []
             for child in block.named_children:
@@ -6687,7 +6731,9 @@ class Applier:
             # A C++ template's `template <...>` header stays unless the new
             # signature brings its own.
             if re.match(r"template\b", new_signature):
-                replace_from = self._symbol_span(func_node)[0].start_byte
+                template_start = self._symbol_span(func_node)[0]
+                assert template_start is not None  # a span starts at a node
+                replace_from = template_start.start_byte
         elif self._signature_has_annotations(new_signature):
             prev = func_node.prev_named_sibling
             while prev is not None and prev.type == "decorator":
@@ -6856,7 +6902,7 @@ class Applier:
         return "\n".join(lines_out)
 
     def _list_scope(
-        self, scopes: list, prefix: str, depth: int, out: list[str]
+        self, scopes: list[tuple[Node, bool]], prefix: str, depth: int, out: list[str]
     ) -> None:
         """
         Append to `out` the list_symbols entries for the symbols that the
@@ -6886,7 +6932,7 @@ class Applier:
         listed once, as what its name targets, with the members of all of
         its blocks (TreeSitterParser.merged_containers).
         """
-        entries = [
+        entries: list[tuple[str, str, Node, int, Node | None]] = [
             e
             for scope, in_class in scopes
             for child in self._scope_members(scope)
@@ -6896,7 +6942,7 @@ class Applier:
             name for kind, name, _node, _rank, _body in entries if kind == "namespace"
         }
         best: dict[str, int] = {}
-        bodies: dict[str, list] = {}
+        bodies: dict[str, list[tuple[Node, bool]]] = {}
         for kind, name, _node, rank, body in entries:
             best[name] = min(best.get(name, rank), rank)
             if body is not None:
@@ -6910,7 +6956,8 @@ class Applier:
         listed = set()
         for i, (kind, name, node, rank, body) in enumerate(entries):
             if shown is not None:
-                if shown[i] is None:
+                shown_i = shown[i]
+                if shown_i is None:
                     if (
                         body is not None
                         and name not in merged
@@ -6929,7 +6976,7 @@ class Applier:
                             out,
                         )
                     continue
-                keyword, label = shown[i]
+                keyword, label = shown_i
                 label = (
                     f"{keyword} {prefix}{label}"
                     if keyword is not None
@@ -6947,7 +6994,9 @@ class Applier:
             else:
                 label = f"{prefix}{name}"
             listed.add(name)
-            line = self._symbol_span(node)[0].start_point[0] + 1
+            first = self._symbol_span(node)[0]
+            assert first is not None  # a symbol's span starts at a node
+            line = first.start_point[0] + 1
             out.append(f"{'  ' * depth}{kind} {label} (line {line})")
             if name in merged:
                 # Under the first entry of the name only (a TS interface
@@ -6958,7 +7007,11 @@ class Applier:
             if members:
                 self._list_scope(members, f"{prefix}{name}.", depth + 1, out)
 
-    def _listed_names(self, entries: list, scopes: list) -> list:
+    def _listed_names(
+        self,
+        entries: list[tuple[str, str, Node, int, Node | None]],
+        scopes: list[Node],
+    ) -> list[tuple[str | None, str] | None]:
         """
         For the list_symbols entries of one container (_list_entries tuples)
         declared in `scopes`, the target each is listed under, as (keyword or
@@ -6977,13 +7030,16 @@ class Applier:
         parser = self.parser
         class_types, func_types, var_types = parser.target_types()
         types = class_types + func_types + var_types
-        declared_in = set(scopes) | {
-            parser._scope(node) for _kind, _name, node, _rank, _body in entries
-        }
+        declared_in = set(scopes)
+        for _kind, _name, node, _rank, _body in entries:
+            scope = parser._scope(node)
+            assert scope is not None  # a listed node has a parent
+            declared_in.add(scope)
         found = parser.scope_declarations(
             sorted(declared_in, key=lambda s: s.start_byte), types
         )
-        shown, taken = [], set()
+        shown: list[tuple[str | None, str] | None] = []
+        taken: set[tuple[str | None, str]] = set()
         for _kind, name, node, _rank, _body in entries:
             own = next((c for c in found.get(name, []) if c.node == node), None)
             if own is None:
@@ -6995,7 +7051,7 @@ class Applier:
             shown.append(label)
         return shown
 
-    def _listed_target(self, own, found: list):
+    def _listed_target(self, own, found: list[Candidate]):
         """_listed_names for the declaration `own` among `found`, the
         declarations of its name in its scope (TreeSitterParser.Candidate
         tuples)."""
@@ -7057,7 +7113,9 @@ class Applier:
             else:
                 yield child
 
-    def _list_entries(self, node, in_class: bool) -> list:
+    def _list_entries(
+        self, node, in_class: bool
+    ) -> list[tuple[str, str, Node, int, Node | None]]:
         """
         The list_symbols entries for `node`, a statement or member of a
         scope (_scope_members), as (kind, name, node, rank, body) tuples:
@@ -7149,9 +7207,18 @@ class Applier:
             "record_declaration": "record",
         }.get(node.type)
         if kind is not None:
-            if name is None or (
-                name_node.type
-                not in ("identifier", "constant", "type_identifier", "scope_resolution")
+            if (
+                name is None
+                or name_node is None
+                or (
+                    name_node.type
+                    not in (
+                        "identifier",
+                        "constant",
+                        "type_identifier",
+                        "scope_resolution",
+                    )
+                )
             ):
                 return []
             # TS interfaces and enums list no members.
@@ -7173,7 +7240,7 @@ class Applier:
             # Overloads, an abstract method's included, are listed once.
             return [(function, name, node, 2, None)] if name is not None else []
         if node.type == "type_alias_declaration":
-            return [("type", name, node, 0, None)]
+            return [("type", name, node, 0, None)] if name is not None else []
         if (
             node.type in ("field_declaration", "constant_declaration")
             and ext == ".java"
@@ -7250,7 +7317,9 @@ class Applier:
             ]
         return []
 
-    def _c_list_entries(self, node, in_class: bool) -> list:
+    def _c_list_entries(
+        self, node, in_class: bool
+    ) -> list[tuple[str, str, Node, int, Node | None]]:
         """_list_entries for a C/C++ node: a function, a class, struct,
         union, enum or namespace, a declaration (its type when that is
         defined there, `struct B {...} b;`, then each name it declares), a
@@ -7600,6 +7669,7 @@ class Applier:
         )
         if (
             tag is not None
+            and spec is not None
             and spec.child_by_field_name("body") is None
             and self.parser.find_container(target) != node
         ):
@@ -7659,9 +7729,11 @@ class Applier:
         if body is None:
             raise ApplierError(f"Could not find body block for target '{target}'")
         if func_node.type == "arrow_function" and body.type != "statement_block":
+            parent = func_node.parent
+            assert parent is not None
             tool = (
                 "replace_function"
-                if func_node.parent.type == "variable_declarator"
+                if parent.type == "variable_declarator"
                 else "replace_value"
             )
             raise ApplierError(
@@ -8048,6 +8120,8 @@ class Applier:
                 content, frame, lead=True, extra=extra, read=shift is None
             )
             if place == "after":
+                # point is set only when line_end was.
+                assert line_end is not None
                 text = self._into_block(point, line_end, body_end, text, extra)
                 other = (
                     other
@@ -8158,7 +8232,9 @@ class Applier:
             "removed from each of them (tabs and spaces differ)."
         )
 
-    def _shifted_matches(self, needle: bytes, body_start: int, body_end: int) -> list:
+    def _shifted_matches(
+        self, needle: bytes, body_start: int, body_end: int
+    ) -> list[tuple[int, int, tuple[str, str, str]]]:
         """
         The places in the bytes [body_start, body_end) of a body where the
         snippet `needle` matches whole lines with its indentation shifted,
@@ -8757,11 +8833,14 @@ class Applier:
         sig_line = func_node.start_point[0]
         braced = ext not in (".py", ".rb")
         clause = None
+        open_row = 0
         if ext == ".rb":
             clauses = [c for c in stmts if c.type in ("rescue", "else", "ensure")]
             clause = clauses[0] if clauses else None
             stmts = [c for c in stmts if c.type not in ("rescue", "else", "ensure")]
         if braced:
+            # Only an empty Ruby method (_empty_method) has no body node.
+            assert body is not None
             compact = body.start_point[0] == body.end_point[0] or bool(
                 stmts
                 and (
@@ -8792,6 +8871,7 @@ class Applier:
             indent = self._get_indent(self.lines[sig_line]) + unit
         if at == "top":
             if braced:
+                assert body is not None
                 return body.start_point[0] + 1, indent
             if ext == ".py" and stmts and self._is_docstring_node(stmts[0]):
                 return stmts[0].end_point[0] + 1, indent
@@ -8799,6 +8879,7 @@ class Applier:
                 return open_row + 1, indent
             return (stmts[0].start_point[0] if stmts else body.start_point[0]), indent
         if braced:
+            assert body is not None
             return body.end_point[0], indent
         if clause is not None:
             return clause.start_point[0], indent
@@ -8821,10 +8902,12 @@ class Applier:
             if string.type == "concatenated_string"
             else [string]
         )
-        return all(
-            not re.match(rb"[a-zA-Z]*", part.text).group().lower().strip(b"ru")
-            for part in parts
-        )
+        for part in parts:
+            prefix = re.match(rb"[a-zA-Z]*", part.text)
+            assert prefix is not None  # it matches the empty string at least
+            if prefix.group().lower().strip(b"ru"):
+                return False
+        return True
 
     def _prepend_to_body(self, target: str, content: str) -> str:
         """
@@ -9542,7 +9625,7 @@ class Applier:
         )
         return "Update successful"
 
-    def _name_position(self, names: list, name: str) -> int:
+    def _name_position(self, names: list[Node], name: str) -> int:
         """The index in an import's list of names (Python names, JS/TS
         specifiers) that add_import_name puts `name` at: its place in their
         order when they are sorted (_sorted_index), in plain, case-sensitive
@@ -9560,7 +9643,7 @@ class Applier:
             node = node if inner is None else inner
             return data[node.start_byte : node.end_byte].decode("utf-8")
 
-        def keys(text: str) -> tuple:
+        def keys(text: str) -> tuple[str, tuple[int, list[int | str], str]]:
             return text, (_name_type(text), _natural(text.lower()), text)
 
         if self.parser.ext == ".py":
@@ -9687,7 +9770,7 @@ class Applier:
 
     def _remove_import_name_js(self, module: str, name: str) -> str:
         stmt, named_imports, specs = self._find_js_named_import(module)
-        if stmt is None:
+        if stmt is None or named_imports is None:
             raise ApplierError(
                 f"Named import from '{module}' not found in {self.filepath}"
             )
@@ -9846,7 +9929,7 @@ class Applier:
             return node
         return None
 
-    def _bound_names(self, node, src: bytes | None = None) -> list:
+    def _bound_names(self, node, src: bytes | None = None) -> list[Node]:
         """
         The name nodes that a destructuring pattern, or an element of one,
         binds, in order: through renamed keys (`{a: x}` binds x), defaults
@@ -10027,7 +10110,7 @@ class Applier:
         return "Update successful"
 
     def _add_parameter_line(
-        self, params, existing: list, parameter: str, before: int | None
+        self, params, existing: list[Node], parameter: str, before: int | None
     ) -> bytes | None:
         """
         The source with `parameter` added to a parameter list written one
@@ -10209,7 +10292,7 @@ class Applier:
             if name not in blank and after.count(name) > max(1, before.count(name)):
                 raise ApplierError(f"Parameter '{name}' already exists in '{target}'")
 
-    def _void_parameter(self, existing: list):
+    def _void_parameter(self, existing: list[Node]):
         """The `void` of a C or C++ parameter list that declares no
         parameters (`f(void)`), or None: the list's one parameter is the
         type `void` alone, with no declarator (`void *p` is a parameter)."""
@@ -10243,7 +10326,7 @@ class Applier:
             node = node.named_children[0]
         return node.type
 
-    def _parameter_entries(self, params) -> list:
+    def _parameter_entries(self, params) -> list[Node]:
         """The parameters of a parameter list, comments left out, and the
         `...` of a C++ variadic function (`f(int a, ...)`), which is a bare
         token there rather than a node of its own like C's."""
@@ -10315,7 +10398,7 @@ class Applier:
             return pattern is not None and pattern.type == "this"
         return False
 
-    def _end_index(self, existing: list, parameter: str) -> int:
+    def _end_index(self, existing: list[Node], parameter: str) -> int:
         """
         The index among a parameter list's entries `existing` that
         add_parameter's "end" puts `parameter` at: before the run of those
@@ -10352,7 +10435,7 @@ class Applier:
         return before
 
     @staticmethod
-    def _ruby_parameter_ranks(params: list) -> list[int]:
+    def _ruby_parameter_ranks(params: list[Node]) -> list[int]:
         """The place of each of the Ruby parameters `params` in Ruby's order
         of parameter kinds: 0 for a required parameter (a name or a
         destructured one), 1 an optional one (`b = 1`), 2 the splat
@@ -10375,7 +10458,7 @@ class Applier:
             ranks.append(rank)
         return ranks
 
-    def _old_variadic(self, params, existing: list) -> int | None:
+    def _old_variadic(self, params, existing: list[Node]) -> int | None:
         """
         For add_parameter's "end" in C++: where a new parameter goes when
         the list ends with the old form of a C variadic function, a last
@@ -10513,7 +10596,7 @@ class Applier:
         self._write_bytes(new_bytes)
         return "Update successful"
 
-    def _marker_span(self, existing: list, idx: int) -> tuple[int, int]:
+    def _marker_span(self, existing: list[Node], idx: int) -> tuple[int, int]:
         """
         The parameters that remove_parameter deletes for existing[idx], as
         (index of the first, count): in Python also a bare `*` right before
@@ -11215,7 +11298,7 @@ class Applier:
 
         return "\n".join(parts)
 
-    def _interface_func_types(self) -> set:
+    def _interface_func_types(self) -> set[str]:
         """Return the set of AST node types that represent functions/methods for this language."""
         ext = self.parser.ext
         if ext == ".py":
@@ -11573,7 +11656,7 @@ class Applier:
         guard = self._include_guard()
         directive_lines = self._file_directive_lines()
         last = directive_lines - 1
-        pending: list = []
+        pending: list[Node] = []
         stop = None
         # Still where a Python docstring or a JS/TS directive can be.
         prologue = True
@@ -11672,7 +11755,7 @@ class Applier:
             return None
         return guard, define
 
-    def _top_level_nodes(self) -> list:
+    def _top_level_nodes(self) -> list[Node]:
         """The nodes among which the file's preamble and imports are: the
         root's named children, the include guard of a C/C++ header that
         holds all of its code (_include_guard) giving way to its `#define`
@@ -12059,7 +12142,7 @@ class Applier:
         Types come first (a type alias as `type`), then each name a `var` or
         `const` declares (`variable`, `constant`), then functions.
         """
-        types_by_name: dict[str, dict] = {}
+        types_by_name: dict[str, dict[str, str | int]] = {}
         values: list[tuple[str, str, int]] = []
         top_level_funcs: list[tuple[str, int]] = []
         methods_by_receiver: dict[str, list[tuple[str, int]]] = {}

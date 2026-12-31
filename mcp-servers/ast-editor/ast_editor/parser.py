@@ -408,7 +408,7 @@ def mask_json_exponents(data: bytes) -> bytes:
     in the real source (node text is always read from the real bytes), and
     its number nodes cover the whole token. Strings are left alone."""
 
-    def keep_strings(match: re.Match) -> bytes:
+    def keep_strings(match: re.Match[bytes]) -> bytes:
         return b"0" if match.group(0) == b"+" else match.group(0)
 
     return _JSON_STRING_OR_EXPONENT_PLUS.sub(keep_strings, data)
@@ -535,7 +535,7 @@ def decode_quoted_key(text: str) -> str:
     if isinstance(name, str):
         return name
 
-    def unescape(match: re.Match) -> str:
+    def unescape(match: re.Match[str]) -> str:
         code = match.group(1) or match.group(2) or match.group(3)
         if code is None:
             return _KEY_SIMPLE_ESCAPES.get(match.group(4), match.group(0))
@@ -616,54 +616,35 @@ class TreeSitterParser:
         self.filepath = filepath
         _, self.ext = os.path.splitext(filepath)
 
-        try:
-            if self.ext == ".py":
-                self.language = Language(tree_sitter_python.language())
-            elif self.ext in (".js", ".jsx", ".mjs", ".cjs"):
-                self.language = Language(tree_sitter_javascript.language())
-            elif self.ext == ".ts":
-                self.language = Language(tree_sitter_typescript.language_typescript())
-            elif self.ext == ".tsx":
-                # The plain TypeScript grammar rejects JSX, which would make
-                # the save-time syntax check refuse valid .tsx edits.
-                self.language = Language(tree_sitter_typescript.language_tsx())
-            elif self.ext == ".json":
-                self.language = Language(tree_sitter_json.language())
-            elif self.ext in (".yml", ".yaml"):
-                self.language = Language(tree_sitter_yaml.language())
-            elif self.ext == ".toml":
-                self.language = Language(tree_sitter_toml.language())
-            elif self.ext in C_EXTS:
-                # Default .h files to C. Use .hpp/.hxx/.hh for C++ headers.
-                self.language = Language(tree_sitter_c.language())
-            elif self.ext in CPP_EXTS:
-                self.language = Language(tree_sitter_cpp.language())
-            elif self.ext in RUBY_EXTS:
-                self.language = Language(tree_sitter_ruby.language())
-            elif self.ext in GO_EXTS:
-                self.language = Language(tree_sitter_go.language())
-            elif self.ext == ".java":
-                self.language = Language(tree_sitter_java.language())
-            else:
-                raise ValueError(f"Unsupported file extension: {self.ext}")
-        except TypeError:
-            # TODO: Older tree-sitter version fallback -- see note in parser source.
-            if self.ext == ".py":
-                self.language = Language(tree_sitter_python.language(), "python")
-            elif self.ext in (".js", ".jsx"):
-                self.language = Language(
-                    tree_sitter_javascript.language(), "javascript"
-                )
-            elif self.ext in (".ts", ".tsx"):
-                self.language = Language(
-                    tree_sitter_typescript.language_typescript(), "typescript"
-                )
-            elif self.ext == ".json":
-                self.language = Language(tree_sitter_json.language(), "json")
-            elif self.ext in (".yml", ".yaml"):
-                self.language = Language(tree_sitter_yaml.language(), "yaml")
-            elif self.ext == ".toml":
-                self.language = Language(tree_sitter_toml.language(), "toml")
+        if self.ext == ".py":
+            self.language = Language(tree_sitter_python.language())
+        elif self.ext in (".js", ".jsx", ".mjs", ".cjs"):
+            self.language = Language(tree_sitter_javascript.language())
+        elif self.ext == ".ts":
+            self.language = Language(tree_sitter_typescript.language_typescript())
+        elif self.ext == ".tsx":
+            # The plain TypeScript grammar rejects JSX, which would make
+            # the save-time syntax check refuse valid .tsx edits.
+            self.language = Language(tree_sitter_typescript.language_tsx())
+        elif self.ext == ".json":
+            self.language = Language(tree_sitter_json.language())
+        elif self.ext in (".yml", ".yaml"):
+            self.language = Language(tree_sitter_yaml.language())
+        elif self.ext == ".toml":
+            self.language = Language(tree_sitter_toml.language())
+        elif self.ext in C_EXTS:
+            # Default .h files to C. Use .hpp/.hxx/.hh for C++ headers.
+            self.language = Language(tree_sitter_c.language())
+        elif self.ext in CPP_EXTS:
+            self.language = Language(tree_sitter_cpp.language())
+        elif self.ext in RUBY_EXTS:
+            self.language = Language(tree_sitter_ruby.language())
+        elif self.ext in GO_EXTS:
+            self.language = Language(tree_sitter_go.language())
+        elif self.ext == ".java":
+            self.language = Language(tree_sitter_java.language())
+        else:
+            raise ValueError(f"Unsupported file extension: {self.ext}")
 
         self.parser = Parser(self.language)
 
@@ -1021,7 +1002,11 @@ class TreeSitterParser:
             if spec is not None and spec.type in _C_TAG_KEYWORDS
             else None
         )
-        if tag is not None and spec.child_by_field_name("body") is None:
+        if (
+            tag is not None
+            and spec is not None
+            and spec.child_by_field_name("body") is None
+        ):
             name = self.node_text(tag)
             keyword = _C_TAG_KEYWORDS[spec.type]
             tagged = target._replace(
@@ -1117,6 +1102,7 @@ class TreeSitterParser:
             curr = stack.pop()
             if curr.type in _SCOPE_WRAPPERS + ("expression_statement",) or (
                 curr.type == "declaration_list"
+                and curr.parent is not None
                 and curr.parent.type == "linkage_specification"
             ):
                 stack.extend(curr.named_children)
@@ -1481,9 +1467,10 @@ class TreeSitterParser:
                         )
                     ]
             for match in self._declarations_in(curr, valid_types, name):
-                found = self.scope_candidates(
-                    [self._scope(match[0])], name, valid_types
-                )
+                # match[0] lies below `node`, so it has a parent.
+                scope = self._scope(match[0])
+                assert scope is not None
+                found = self.scope_candidates([scope], name, valid_types)
                 if not any(c.node == match[0] for c in found):
                     found.append(self.candidate(*match))
                 return found
@@ -1554,6 +1541,7 @@ class TreeSitterParser:
                         )
                 if curr.type in _SCOPE_WRAPPERS + ("expression_statement",) or (
                     curr.type == "declaration_list"
+                    and curr.parent is not None
                     and curr.parent.type == "linkage_specification"
                 ):
                     queue.extend(curr.named_children)
@@ -1571,6 +1559,7 @@ class TreeSitterParser:
             parent = node.parent
             if (
                 keyword is not None
+                and parent is not None
                 and parent.type
                 in ("type_definition", "declaration", "field_declaration")
                 and parent.child_by_field_name("type") == node
@@ -1664,7 +1653,7 @@ class TreeSitterParser:
             if declarator is not None
             else None
         )
-        if params is None:
+        if declarator is None or params is None:
             return (), ""
         shown = []
         for child in params.children:
@@ -1837,7 +1826,7 @@ class TreeSitterParser:
                 c.node.type in _JS_FUNCTIONS for c in match
             ):
                 match = [c for c in match if c.node.type in _JS_FUNCTIONS]
-        symbols: dict[tuple, list[Candidate]] = {}
+        symbols: dict[tuple[object, ...], list[Candidate]] = {}
         for c in match:
             overloads = c.function and self.ext in CPP_EXTS + (".java",)
             symbols.setdefault(

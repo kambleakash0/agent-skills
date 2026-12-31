@@ -36,6 +36,9 @@ packages = ["ast_editor"]
 [tool.uv]
 exclude-newer = "7 days"
 
+[tool.basedpyright]
+typeCheckingMode = "standard"
+
 [project.urls]
 Homepage = "https://github.com/kambleakash0/agent-skills/tree/main/mcp-servers"
 Repository = "https://github.com/kambleakash0/agent-skills"
