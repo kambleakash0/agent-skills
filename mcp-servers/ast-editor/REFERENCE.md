@@ -25,7 +25,7 @@ Details behind the [README](./README.md). Every tool takes an absolute `file_pat
 | `remove_parameter` | `target`, `parameter_name` | Removes a parameter by name. |
 | `add_import` | `import_text` | Adds a whole import line into the group it belongs with, at its sorted place. Skips duplicates. |
 | `add_import_name` | `module`, `name` | Adds one name to an existing `from m import ...` (Python) or `import { ... } from "m"` (JS/TS). |
-| `remove_import` | `import_text` | Removes the line that matches. |
+| `remove_import` | `import_text` | Removes the import statement whose text matches, multi-line ones included. A line that isn't an import is refused. |
 | `remove_import_name` | `module`, `name` | Removes one name from a named import; the line goes with its last name. |
 | `edit_leading_comment` | `target`, `op`, `comment=""` | `op` is `add`, `replace` or `remove`. `comment` includes its markers (`# ...`, `/** ... */`). `add` is refused if a comment exists. |
 | `replace_docstring` | `target`, `new_docstring` | Python only. Sets a function, class or (with `target=""`) module docstring. Pass the string literal with its quotes. |
@@ -50,10 +50,11 @@ Run `list_symbols` first: every name it prints is a target, and names are case-s
 
 ## Safety nets
 
-- **Syntax check.** Before writing, the result is re-parsed. An edit that adds a syntax error is refused with its line and column, and the file is unchanged. Files that already had errors aren't guarded. Python is checked by the interpreter's own parser. Valid code in syntax the grammar doesn't know (very new features, macro-heavy C and C++) can be refused: make that edit with your normal tool.
+- **Errors.** A refused or failed call comes back as an MCP error (`isError`), and its message says why.
+- **Syntax check.** Before writing, the result is re-parsed. An edit that adds a syntax error is refused with its line and column, and the file is unchanged. Files that already had errors aren't guarded; JSON trailing commas don't count as errors. In YAML, an edit that would repeat a key in a mapping is refused too, and a TOML result must also pass Python's own TOML parser (3.11 and newer). Python is checked by the interpreter's own parser. Valid code in syntax the grammar doesn't know (very new features, macro-heavy C and C++) can be refused: make that edit with your normal tool.
 - **Line endings and BOM.** CRLF and LF files keep theirs (a mixed file keeps each untouched line's own), a missing final newline stays missing, and a UTF-8 BOM stays.
 - **Encoding.** Only UTF-8 files are edited. UTF-16, UTF-32, Latin-1 and files with NUL bytes are refused, unchanged.
-- **Indentation.** New code is indented like its surroundings, in tabs where the file uses tabs. Config files are never converted.
+- **Indentation.** New code is indented like its surroundings, in tabs where the file uses tabs. A multi-line value is indented to its key's depth with the file's tabs or spaces; in YAML it goes on the lines below the key.
 
 ## Languages
 
@@ -63,7 +64,7 @@ Run `list_symbols` first: every name it prints is a target, and names are case-s
 - **Ruby:** `require`, `require_relative`, `load` and `autoload` count as imports. A Sorbet `sig` above a method is part of it. An endless method (`def f = x`) has no body for the body tools.
 - **Go:** `add_method` puts the method after the struct at top level, not inside it. `add_field` takes the literal field text (`"\tversion int"`), and `var f = func() {...}` is a function. Ruby's `add_field` also takes literal text, such as `attr_accessor :capacity`.
 - **Java:** annotations travel with their method. Constructors, enum members and fields are targets.
-- **JSON, YAML, TOML:** `add_key` quotes a key only where the format needs it, and for TOML a dot separates the parts of a dotted key. Inline objects, inline tables and flow mappings stay inline. YAML and TOML comments can be edited with `edit_leading_comment`.
+- **JSON, YAML, TOML:** `add_key` quotes a key only where the format needs it, and for TOML a dot separates the parts of a dotted key. Inline objects, inline tables and flow mappings stay inline. A JSON file with trailing commas keeps them. A YAML `replace_value` keeps the old value's `&anchor` and `!tag` unless the new value has its own. YAML and TOML comments can be edited with `edit_leading_comment`.
 
 ## Installation details
 

@@ -414,10 +414,96 @@ def mask_json_exponents(data: bytes) -> bytes:
     return _JSON_STRING_OR_EXPONENT_PLUS.sub(keep_strings, data)
 
 
+# The tokens json_trailing_comma_offsets tells apart: a string, a line
+# comment, the start of a block comment, whitespace, a comma, a closing
+# bracket, and any other text. It reads the source once, left to right.
+_JSON_TOKEN_OR_TRAILING_COMMA = re.compile(
+    rb'(?P<string>"(?:[^"\\\n]|\\.)*")'
+    rb"|(?P<line>//[^\n]*)"
+    rb"|(?P<open>/\*)"
+    rb"|(?P<space>\s+)"
+    rb"|(?P<comma>,)"
+    rb"|(?P<close>[}\]])"
+    rb'|(?P<other>[^\s"/,}\]]+|.)',
+    re.DOTALL,
+)
+
+
+# What a string that is never closed would span: to the end of its line.
+_JSON_UNCLOSED_STRING = re.compile(rb'"(?:[^"\\\n]|\\.)*', re.DOTALL)
+
+
+def json_trailing_comma_offsets(data: bytes) -> list[int]:
+    """The byte offsets of the trailing commas (a comma after the last entry
+    of an object or array, as JSONC allows) in JSON source. Commas inside
+    strings and comments are no trailing commas. The source is read once, so
+    the time is linear in its size whatever it holds."""
+    offsets: list[int] = []
+    pending = None  # the last `,` that only whitespace and comments follow so far
+    unclosed = False  # a `/*` was found with no `*/` after it, so none has one
+    match = _JSON_TOKEN_OR_TRAILING_COMMA.match
+    pos, size = 0, len(data)
+    skip_quotes = 0  # a `"` before this offset starts no string (see below)
+    while pos < size:
+        if pos < skip_quotes and data[pos] == 0x22:
+            pending = None
+            pos += 1
+            continue
+        m = match(data, pos)
+        # Always a match: the last alternative takes any one character.
+        assert m is not None
+        if m.lastgroup == "other" and data[pos] == 0x22:
+            # A `"` that no string follows: no later `"` before the end of
+            # its line starts one either (each is escaped, or the line would
+            # have closed the first), so they are not tried again.
+            unclosed_string = _JSON_UNCLOSED_STRING.match(data, pos)
+            # Always a match: data[pos] is a `"`.
+            assert unclosed_string is not None
+            skip_quotes = unclosed_string.end()
+        pos = m.end()
+        kind = m.lastgroup
+        if kind == "comma":
+            pending = m.start()
+        elif kind == "close":
+            if pending is not None:
+                offsets.append(pending)
+                pending = None
+        elif kind == "open":
+            # A block comment runs to the first `*/`. One that is never
+            # closed is no comment (the comma before it is no trailing one),
+            # and, as nothing later closes it either, it is looked for once.
+            end = -1 if unclosed else data.find(b"*/", pos)
+            if end == -1:
+                unclosed = True
+                pending = None
+            else:
+                pos = end + 2
+        elif kind in ("string", "other"):
+            pending = None
+    return offsets
+
+
+def mask_json_trailing_commas(data: bytes) -> bytes:
+    """Return JSON source with each trailing comma turned into a space.
+    tree-sitter-json rejects the comma that JSONC allows after the last
+    entry of an object or array and parses the whole container as an ERROR
+    node, so the edit guard would treat the file as already broken. A space
+    is the same length, so a tree built from the masked copy has every node
+    where it is in the real source (node text is always read from the real
+    bytes). Strings and comments are left alone."""
+    offsets = json_trailing_comma_offsets(data)
+    if not offsets:
+        return data
+    masked = bytearray(data)
+    for offset in offsets:
+        masked[offset] = 0x20
+    return bytes(masked)
+
+
 # A backslash escape in a double-quoted key or path segment: \uXXXX,
 # \UXXXXXXXX, \xHH or a single character.
 _KEY_ESCAPE = re.compile(
-    r"\\(?:u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|x([0-9A-Fa-f]{2})|(.))", re.S
+    r"\\(?:u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|x([0-9A-Fa-f]{2})|(.))", re.DOTALL
 )
 _KEY_SIMPLE_ESCAPES = {
     "b": "\b",
@@ -624,14 +710,23 @@ class TreeSitterParser:
                 f"{filepath} {what}; ast-editor reads and writes UTF-8 files only. "
                 "Convert it to UTF-8, or make this edit with your normal edit tool."
             )
+        # A JSON file that has a trailing comma (JSONC) is parsed with those
+        # commas masked; one without keeps refusing them, as strict JSON does.
+        self.json_trailing_commas = self.ext == ".json" and bool(
+            json_trailing_comma_offsets(self.source_bytes)
+        )
         self.tree = self.parse(self.source_bytes)
 
     def parse(self, data: bytes):
         """Parse LF source with this file's grammar: the file itself, or an
         edited version of it for the save-time syntax check. JSON is parsed
-        from a copy with its exponent signs masked (mask_json_exponents)."""
+        from a copy with its exponent signs masked (mask_json_exponents) and,
+        when the file itself has trailing commas (json_trailing_commas), its
+        trailing commas (mask_json_trailing_commas)."""
         if self.ext == ".json":
             data = mask_json_exponents(data)
+            if self.json_trailing_commas:
+                data = mask_json_trailing_commas(data)
         return self.parser.parse(data)
 
     def target_types(self) -> tuple[list[str], list[str], list[str]]:

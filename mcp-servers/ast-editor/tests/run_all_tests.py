@@ -397,6 +397,325 @@ def test_typescript():
 # ──────────────────────────────────────────────
 
 
+def test_feedback_tool_errors():
+    print("\n═══ refusals and failures come back as MCP errors (isError) ═══")
+
+    # Every refusal or failure is a Refusal (a str subclass) that the tool
+    # wrapper sends as an error result with the same text and structured
+    # content {"result": text}; results, including empty ones, are not
+    # errors. The tests go through a real in-memory MCP client, and call
+    # the functions directly to check their strings did not change.
+    import asyncio
+    import tempfile
+
+    from mcp import Client
+
+    from ast_editor import server
+
+    def same(label, got, expected):
+        check(label, "OK" if got == expected else f"{got!r} != {expected!r}", "OK")
+
+    async def call(tool_name, args):
+        async with Client(server.mcp) as client:
+            return await client.call_tool(tool_name, args)
+
+    def run(tool_name, **args):
+        return asyncio.run(call(tool_name, args))
+
+    def verdict(label, tool_name, args, is_error, text):
+        r = asyncio.run(call(tool_name, args))
+        got = r.content[0].text
+        same(f"{label}: is_error", r.is_error, is_error)
+        same(f"{label}: text", got, text)
+        same(f"{label}: one text block", len(r.content), 1)
+        same(f"{label}: structured content", r.structured_content, {"result": text})
+
+    source = "def f(a):\n    y = 3\n    return 7\n\n\nCannot = 1\n"
+    work = tempfile.mkdtemp(prefix="ast-editor-errors-")
+    try:
+
+        def write(name, text):
+            path = os.path.join(work, name)
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+            return path
+
+        def text_of(path):
+            with open(path, encoding="utf-8", newline="") as f:
+                return f.read()
+
+        py = write("m.py", source)
+        txt = write("m.txt", "hello\n")
+        empty = write("empty.py", "")
+        rel = "m.py"
+        missing = os.path.join(work, "missing.py")
+
+        # Failures: is_error true, the text as it always was.
+        bad = "def f(:\n"
+        refused = server.replace_function(py, "f", bad)
+        check(
+            "direct call: a refused edit keeps its text",
+            refused,
+            "Cannot perform edit: Edit refused",
+        )
+        verdict(
+            "refused edit (syntax error)",
+            "replace_function",
+            {"file_path": py, "target": "f", "content": bad},
+            True,
+            str(refused),
+        )
+        same("refused edit leaves the file unchanged", text_of(py), source)
+
+        gone = server.replace_function(py, "nope", "def nope(): pass")
+        same(
+            "direct call: a missing target keeps its text",
+            str(gone),
+            f"Cannot perform edit: Target 'nope' not found in {py}",
+        )
+        verdict(
+            "missing target",
+            "replace_function",
+            {"file_path": py, "target": "nope", "content": "def nope(): pass"},
+            True,
+            str(gone),
+        )
+
+        relative = server.replace_function(rel, "f", "def f(): pass")
+        same(
+            "direct call: a relative path keeps its text",
+            str(relative),
+            f"file_path must be an absolute path, got: {rel}",
+        )
+        verdict(
+            "relative file_path",
+            "replace_function",
+            {"file_path": rel, "target": "f", "content": "def f(): pass"},
+            True,
+            str(relative),
+        )
+
+        absent = server.replace_function(missing, "f", "def f(): pass")
+        same(
+            "direct call: a missing file keeps its text",
+            str(absent),
+            f"File not found: {missing}",
+        )
+        verdict(
+            "missing file",
+            "replace_function",
+            {"file_path": missing, "target": "f", "content": "def f(): pass"},
+            True,
+            str(absent),
+        )
+        verdict(
+            "a directory is not a file",
+            "list_symbols",
+            {"file_path": work},
+            True,
+            f"File not found: {work}",
+        )
+
+        no_symbol = server.read_symbol(py, "zzz")
+        same(
+            "direct call: read_symbol on a missing target keeps its text",
+            str(no_symbol),
+            f"Cannot read symbol: Target 'zzz' not found in {py}",
+        )
+        verdict(
+            "read_symbol on a missing target",
+            "read_symbol",
+            {"file_path": py, "target": "zzz"},
+            True,
+            str(no_symbol),
+        )
+
+        unsupported = server.list_symbols(txt)
+        same(
+            "direct call: list_symbols on an unsupported file keeps its text",
+            str(unsupported),
+            "Cannot list symbols: Unsupported file extension: .txt",
+        )
+        verdict(
+            "list_symbols on an unsupported extension",
+            "list_symbols",
+            {"file_path": txt},
+            True,
+            str(unsupported),
+        )
+        verdict(
+            "read_imports on an unsupported extension",
+            "read_imports",
+            {"file_path": txt},
+            True,
+            str(server.read_imports(txt)),
+        )
+        verdict(
+            "find_references on an unsupported extension",
+            "find_references",
+            {"file_path": txt, "target": "x"},
+            True,
+            str(server.find_references(txt, "x")),
+        )
+        verdict(
+            "an edit tool on an unsupported extension",
+            "add_top_level",
+            {"file_path": txt, "content": "x = 1"},
+            True,
+            str(server.add_top_level(txt, "x = 1")),
+        )
+        same(
+            "failures leave the files unchanged",
+            (text_of(py), text_of(txt)),
+            (source, "hello\n"),
+        )
+
+        # A crash inside a tool is an error too.
+        class Crashing:
+            def __init__(self, *args):
+                raise RuntimeError("boom")
+
+        real_applier = server.Applier
+        server.Applier = Crashing
+        try:
+            crash = server.replace_function(py, "f", "def f(): pass")
+            same(
+                "direct call: a crash keeps its text",
+                str(crash),
+                "Internal error in replace_function: RuntimeError: boom",
+            )
+            verdict(
+                "internal error (edit tool)",
+                "replace_function",
+                {"file_path": py, "target": "f", "content": "def f(): pass"},
+                True,
+                str(crash),
+            )
+            verdict(
+                "internal error (read tool)",
+                "read_symbol",
+                {"file_path": py, "target": "f"},
+                True,
+                "Internal error in read_symbol: RuntimeError: boom",
+            )
+        finally:
+            server.Applier = real_applier
+
+        # Every tool refuses a relative path as an error. The arguments come
+        # from each tool's input schema.
+        def sample(prop):
+            if "enum" in prop:
+                return prop["enum"][0]
+            kind = prop.get("type")
+            if kind == "boolean":
+                return False
+            if kind == "integer":
+                return 0
+            if kind == "array":
+                return []
+            return "x"
+
+        tools = asyncio.run(server.mcp.list_tools())
+        same("every tool is checked", len(tools), 28)
+        for tool in tools:
+            args = {
+                k: sample(v)
+                for k, v in tool.input_schema["properties"].items()
+                if k in tool.input_schema.get("required", [])
+            }
+            args["file_path"] = rel
+            r = asyncio.run(call(tool.name, args))
+            same(
+                f"{tool.name}: a relative path is an error",
+                (r.is_error, r.content[0].text),
+                (True, f"file_path must be an absolute path, got: {rel}"),
+            )
+
+        # Results are not errors, even empty ones or one that starts with
+        # "Cannot".
+        r = run("read_symbol", file_path=py, target="f")
+        same(
+            "a read is not an error",
+            (r.is_error, r.content[0].text, r.structured_content),
+            (
+                False,
+                "def f(a):\n    y = 3\n    return 7",
+                {"result": "def f(a):\n    y = 3\n    return 7"},
+            ),
+        )
+        r = run("read_symbol", file_path=py, target="Cannot")
+        same(
+            "a read that starts with Cannot is not an error",
+            (r.is_error, r.content[0].text),
+            (False, "Cannot = 1"),
+        )
+        same(
+            "direct call: such a read is a plain str",
+            type(server.read_symbol(py, "Cannot")),
+            str,
+        )
+        r = run("find_references", file_path=py, target="zzz_nohit")
+        same(
+            "find_references without a hit is not an error",
+            (r.is_error, r.content[0].text),
+            (False, f"(no references to 'zzz_nohit' found in {py})"),
+        )
+        r = run("read_imports", file_path=py)
+        same(
+            "read_imports without imports is not an error",
+            (r.is_error, r.content[0].text),
+            (False, "(no imports found)"),
+        )
+        r = run("list_symbols", file_path=empty)
+        same(
+            "list_symbols of a file without symbols is not an error", r.is_error, False
+        )
+        r = run("list_symbols", file_path=py)
+        same("list_symbols is not an error", r.is_error, False)
+
+        r = run(
+            "replace_in_body",
+            file_path=py,
+            target="f",
+            old_snippet="y = 3",
+            new_snippet="y = 4",
+        )
+        same(
+            "a successful edit is not an error",
+            (r.is_error, r.content[0].text, r.structured_content),
+            (False, "Updated", {"result": "Updated"}),
+        )
+        same(
+            "a successful edit changes the file",
+            text_of(py),
+            source.replace("y = 3", "y = 4"),
+        )
+        r = run("add_import", file_path=py, import_text="import os")
+        same("add_import is not an error", r.is_error, False)
+        r = run("add_import", file_path=py, import_text="import os")
+        same(
+            "add_import of a duplicate is not an error",
+            (r.is_error, r.content[0].text),
+            (False, "Skipped (duplicate)"),
+        )
+        same(
+            "direct call: a success is a plain str",
+            (type(server.delete_in_body(py, "f", "y = 4")), text_of(py)),
+            (str, "import os\n\n\ndef f(a):\n    return 7\n\n\nCannot = 1\n"),
+        )
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+    # The wrapper returns the original function, which keeps its docstring
+    # and signature, and a Refusal is a str.
+    check("Refusal is a str", str(issubclass(server.Refusal, str)), "True")
+    same(
+        "the registered functions are the originals",
+        server.replace_function.__name__,
+        "replace_function",
+    )
+
+
 def test_json():
     print("\n═══ JSON (.json) ═══")
 
@@ -717,6 +1036,903 @@ def test_imports():
 # ──────────────────────────────────────────────
 
 
+def test_feedback_remove_import():
+    print("\n═══ remove_import removes import statements, not lines ═══")
+
+    # (label, file name, source, argument, expected file text)
+    go = 'package main\n\nimport (\n\t"fmt"\n\tf "os"\n)\n\nfunc main() {}\n'
+    cases = [
+        # The forms that worked before, line by line.
+        (
+            "py one line",
+            "m.py",
+            "import os\nimport sys\n\nx = 1\n",
+            "import os",
+            "import sys\n\nx = 1\n",
+        ),
+        (
+            "py argument with spaces around it",
+            "m.py",
+            "import os\nimport sys\n",
+            "  import sys \n",
+            "import os\n",
+        ),
+        (
+            "py from-import",
+            "m.py",
+            "from a import b\nx = 1\n",
+            "from a import b",
+            "x = 1\n",
+        ),
+        (
+            "py __future__",
+            "m.py",
+            "from __future__ import annotations\nimport os\n",
+            "from __future__ import annotations",
+            "import os\n",
+        ),
+        (
+            "py in a function",
+            "m.py",
+            "def f():\n    import os\n    return 1\n",
+            "import os",
+            "def f():\n    return 1\n",
+        ),
+        (
+            "py the first of two identical imports",
+            "m.py",
+            "import os\nx = 1\nimport os\n",
+            "import os",
+            "x = 1\nimport os\n",
+        ),
+        (
+            "py with the comment that ends its line",
+            "m.py",
+            "import os  # c\nx = 1\n",
+            "import os  # c",
+            "x = 1\n",
+        ),
+        (
+            "js one line",
+            "m.js",
+            "import { a } from './a';\n\nfoo();\n",
+            "import { a } from './a';",
+            "\nfoo();\n",
+        ),
+        (
+            "js side effect",
+            "m.js",
+            "import './x';\nimport b from './b';\n",
+            "import './x';",
+            "import b from './b';\n",
+        ),
+        (
+            "ts import type",
+            "m.ts",
+            "import type { A } from './a';\nfoo();\n",
+            "import type { A } from './a';",
+            "foo();\n",
+        ),
+        (
+            "js require",
+            "m.js",
+            "const fs = require('fs');\nfoo();\n",
+            "const fs = require('fs');",
+            "foo();\n",
+        ),
+        (
+            "ts re-export",
+            "m.ts",
+            "export { a } from './a';\nfoo();\n",
+            "export { a } from './a';",
+            "foo();\n",
+        ),
+        (
+            "c include",
+            "m.c",
+            "#include <stdio.h>\n#include <stdlib.h>\nint x;\n",
+            "#include <stdlib.h>",
+            "#include <stdio.h>\nint x;\n",
+        ),
+        (
+            "c include with a comment after it",
+            "m.c",
+            "#include <stdio.h>\n#include <stdlib.h> // x\nint x;\n",
+            "#include <stdlib.h>",
+            "#include <stdio.h>\nint x;\n",
+        ),
+        (
+            "c include, its comment in the argument",
+            "m.c",
+            "#include <stdio.h>\n#include <stdlib.h> /* x */\nint x;\n",
+            "#include <stdlib.h> /* x */",
+            "#include <stdio.h>\nint x;\n",
+        ),
+        (
+            "c include in a guard",
+            "m.h",
+            "#ifndef M_H\n#define M_H\n#include <a.h>\n#endif\n",
+            "#include <a.h>",
+            "#ifndef M_H\n#define M_H\n#endif\n",
+        ),
+        (
+            "c include on the last line without a line break",
+            "m.c",
+            "int x;\n#include <a.h>",
+            "#include <a.h>",
+            "int x;",
+        ),
+        (
+            "rb require",
+            "m.rb",
+            "require 'json'\nrequire_relative 'a'\nputs 1\n",
+            "require 'json'",
+            "require_relative 'a'\nputs 1\n",
+        ),
+        (
+            "rb require_relative",
+            "m.rb",
+            "require 'json'\nrequire_relative 'a'\nputs 1\n",
+            "require_relative 'a'",
+            "require 'json'\nputs 1\n",
+        ),
+        (
+            "java import",
+            "A.java",
+            "package p;\nimport java.util.List;\nimport static a.B.c;\nclass A {}\n",
+            "import static a.B.c;",
+            "package p;\nimport java.util.List;\nclass A {}\n",
+        ),
+        (
+            "go single import",
+            "m.go",
+            'package main\n\nimport "fmt"\n\nfunc main() {}\n',
+            'import "fmt"',
+            "package main\n\n\nfunc main() {}\n",
+        ),
+        (
+            "go single import by its spec",
+            "m.go",
+            'package main\n\nimport "fmt"\n\nfunc main() {}\n',
+            '"fmt"',
+            "package main\n\n\nfunc main() {}\n",
+        ),
+        # A statement over several lines.
+        (
+            "js several lines, as written",
+            "m.js",
+            "import {\n  a,\n  b,\n} from './a';\n\nfoo();\n",
+            "import {\n  a,\n  b,\n} from './a';",
+            "\nfoo();\n",
+        ),
+        (
+            "js several lines, on one",
+            "m.js",
+            "import b from './b';\nimport {\n  a,\n  b,\n} from './a';\nfoo();\n",
+            "import { a, b, } from './a';",
+            "import b from './b';\nfoo();\n",
+        ),
+        (
+            "ts several lines, import type",
+            "m.ts",
+            "import type {\n  A,\n} from './a';\nfoo();\n",
+            "import type { A, } from './a';",
+            "foo();\n",
+        ),
+        (
+            "py several lines",
+            "m.py",
+            "import os\nfrom x import (\n    a,\n    b,\n)\n\nx = 1\n",
+            "from x import (\n    a,\n    b,\n)",
+            "import os\n\nx = 1\n",
+        ),
+        (
+            "py several lines, with the comment that ends them",
+            "m.py",
+            "from x import (\n    a,\n)  # c\nx = 1\n",
+            "from x import ( a, )",
+            "x = 1\n",
+        ),
+        (
+            "py several lines, in a function",
+            "m.py",
+            "def f():\n    from x import (\n        a,\n    )\n    return 1\n",
+            "from x import ( a, )",
+            "def f():\n    return 1\n",
+        ),
+        # Spacing next to brackets and commas, and a comma before a closing
+        # bracket, do not count: the usual one-line form names the statement.
+        (
+            "js several lines, one-line form without the trailing comma",
+            "m.js",
+            "import {\n  a,\n  b,\n} from './a';\nfoo();\n",
+            "import { a, b } from './a';",
+            "foo();\n",
+        ),
+        (
+            "js no spaces inside the braces",
+            "m.js",
+            "import { a, b } from './a';\nfoo();\n",
+            "import {a,b} from './a';",
+            "foo();\n",
+        ),
+        (
+            "py several lines, one-line form without the trailing comma",
+            "m.py",
+            "from x import (\n    a,\n    b,\n)\nx = 1\n",
+            "from x import (a, b)",
+            "x = 1\n",
+        ),
+        # Go: a spec in a block.
+        (
+            "go a spec",
+            "m.go",
+            go,
+            '"fmt"',
+            'package main\n\nimport (\n\tf "os"\n)\n\nfunc main() {}\n',
+        ),
+        (
+            "go a spec with an alias",
+            "m.go",
+            go,
+            'f "os"',
+            'package main\n\nimport (\n\t"fmt"\n)\n\nfunc main() {}\n',
+        ),
+        (
+            "go a spec with `import `",
+            "m.go",
+            go,
+            'import f "os"',
+            'package main\n\nimport (\n\t"fmt"\n)\n\nfunc main() {}\n',
+        ),
+        (
+            "go a spec with its comment",
+            "m.go",
+            'package main\n\nimport (\n\t"fmt" // f\n\t"os"\n)\n',
+            '"fmt"',
+            'package main\n\nimport (\n\t"os"\n)\n',
+        ),
+        (
+            "go the last spec leaves the block",
+            "m.go",
+            'package main\n\nimport (\n\t"fmt"\n)\n\nfunc main() {}\n',
+            '"fmt"',
+            "package main\n\nimport (\n)\n\nfunc main() {}\n",
+        ),
+        (
+            "go a block",
+            "m.go",
+            'package main\n\nimport (\n\t"fmt"\n\t"os"\n)\n\nfunc main() {}\n',
+            'import (\n\t"fmt"\n\t"os"\n)',
+            "package main\n\n\nfunc main() {}\n",
+        ),
+        (
+            "go a spec in a block on a line",
+            "m.go",
+            'package main\n\nimport ("fmt"; "os")\n',
+            '"fmt"',
+            'package main\n\nimport ("os")\n',
+        ),
+        # A statement that shares its line.
+        ("py before code", "m.py", "import os; x = 1\n", "import os", "x = 1\n"),
+        (
+            "py before code, indented",
+            "m.py",
+            "def f():\n    import os; return 1\n",
+            "import os",
+            "def f():\n    return 1\n",
+        ),
+        (
+            "py after code, with a comment",
+            "m.py",
+            "x = 1; import os  # c\n",
+            "import os",
+            "x = 1  # c\n",
+        ),
+        (
+            "py after code",
+            "m.py",
+            "x = 1; import os\ny = 2\n",
+            "import os",
+            "x = 1\ny = 2\n",
+        ),
+        (
+            "js between code",
+            "m.js",
+            "a(); import x from 'y'; b();\n",
+            "import x from 'y';",
+            "a(); b();\n",
+        ),
+        (
+            "js after code, with a comment",
+            "m.js",
+            "a(); import x from 'y'; // c\n",
+            "import x from 'y';",
+            "a(); // c\n",
+        ),
+        ("rb before code", "m.rb", "require 'a'; puts 1\n", "require 'a'", "puts 1\n"),
+        # A Ruby require with a modifier is one statement with it, as the line was.
+        (
+            "rb require with `if`",
+            "m.rb",
+            "require 'a' if x\nputs 1\n",
+            "require 'a' if x",
+            "puts 1\n",
+        ),
+        (
+            "rb require with `rescue`",
+            "m.rb",
+            "require 'a' rescue nil\nputs 1\n",
+            "require 'a' rescue nil",
+            "puts 1\n",
+        ),
+        (
+            "rb require in a block",
+            "m.rb",
+            "begin\n  require 'a'\n  puts 1\nrescue LoadError\nend\n",
+            "require 'a'",
+            "begin\n  puts 1\nrescue LoadError\nend\n",
+        ),
+        # A comment that ends the line goes with a statement that has its lines.
+        (
+            "py a trailing comment",
+            "m.py",
+            "import os  # for x\nimport sys\n",
+            "import os",
+            "import sys\n",
+        ),
+        (
+            "js a trailing comment",
+            "m.js",
+            "import a from 'a'; // c\nimport b from 'b';\n",
+            "import a from 'a';",
+            "import b from 'b';\n",
+        ),
+        (
+            "js a trailing comment, no `;`",
+            "m.js",
+            "import a from 'a' // c\nfoo()\n",
+            "import a from 'a'",
+            "foo()\n",
+        ),
+        (
+            "js a trailing block comment",
+            "m.js",
+            "import a from 'a'; /* c */\nfoo();\n",
+            "import a from 'a';",
+            "foo();\n",
+        ),
+        (
+            "py a following comment line stays",
+            "m.py",
+            "import os\n# about sys\nimport sys\n",
+            "import os",
+            "# about sys\nimport sys\n",
+        ),
+        # A `;` that ends the statement is in the argument or not.
+        (
+            "py `;` in the argument",
+            "m.py",
+            "import os;\nx = 1\n",
+            "import os;",
+            "x = 1\n",
+        ),
+        (
+            "py `;` in the file only",
+            "m.py",
+            "import os;\nx = 1\n",
+            "import os",
+            "x = 1\n",
+        ),
+        (
+            "py from-import with `;`",
+            "m.py",
+            "from m import n;\nx = 1\n",
+            "from m import n;",
+            "x = 1\n",
+        ),
+        (
+            "py `;` and the comment",
+            "m.py",
+            "import os; # c\nx = 1\n",
+            "import os; # c",
+            "x = 1\n",
+        ),
+        (
+            "rb `;` in the argument",
+            "m.rb",
+            "require 'a';\nputs 1\n",
+            "require 'a';",
+            "puts 1\n",
+        ),
+        (
+            "js `;` in the file only",
+            "m.js",
+            "import a from 'a';\nfoo();\n",
+            "import a from 'a'",
+            "foo();\n",
+        ),
+        (
+            "js `;` on the next line",
+            "m.js",
+            "import a from 'a'\n;[1].map(f)\n",
+            "import a from 'a'",
+            ";[1].map(f)\n",
+        ),
+        (
+            "js `;` on the next line, in the argument",
+            "m.js",
+            "import a from 'a'\n;[1].map(f)\n",
+            "import a from 'a'\n;",
+            ";[1].map(f)\n",
+        ),
+        (
+            "js `;` after blanks, then code",
+            "m.js",
+            "a(); import x from 'y' ; b();\n",
+            "import x from 'y'",
+            "a(); b();\n",
+        ),
+        # A line of imports only goes whole, with all of them.
+        (
+            "py two statements, the line",
+            "m.py",
+            "import os; import sys\nx = 1\n",
+            "import os; import sys",
+            "x = 1\n",
+        ),
+        (
+            "py two statements, the line with `;`",
+            "m.py",
+            "import os; import sys;\nx = 1\n",
+            "import os; import sys;",
+            "x = 1\n",
+        ),
+        (
+            "py two statements, the first only",
+            "m.py",
+            "import os; import sys\nx = 1\n",
+            "import os",
+            "import sys\nx = 1\n",
+        ),
+        (
+            "js two statements, the line",
+            "m.js",
+            'import n from "n"; import o from "o";\nfoo();\n',
+            'import n from "n"; import o from "o";',
+            "foo();\n",
+        ),
+        (
+            "rb two statements, the line",
+            "m.rb",
+            "require 'j'; require 'k'\nputs 1\n",
+            "require 'j'; require 'k'",
+            "puts 1\n",
+        ),
+        (
+            "go two specs, the line",
+            "m.go",
+            'package main\n\nimport (\n\t"a/b"; "c/d"\n\t"e"\n)\n',
+            '"a/b"; "c/d"',
+            'package main\n\nimport (\n\t"e"\n)\n',
+        ),
+        (
+            "py two statements, the line with a comment",
+            "m.py",
+            "import os; import sys  # c\nx = 1\n",
+            "import os; import sys  # c",
+            "x = 1\n",
+        ),
+        # TypeScript import aliases.
+        (
+            "ts import = require",
+            "m.ts",
+            'import fs = require("fs");\nfoo();\n',
+            'import fs = require("fs");',
+            "foo();\n",
+        ),
+        (
+            "ts import alias",
+            "m.ts",
+            "import foo = bar.baz;\nfoo();\n",
+            "import foo = bar.baz;",
+            "foo();\n",
+        ),
+        (
+            "ts export import alias",
+            "m.ts",
+            "export import x2 = y.z;\nfoo();\n",
+            "export import x2 = y.z;",
+            "foo();\n",
+        ),
+        (
+            "ts import alias, no `;`",
+            "m.ts",
+            "import foo = bar.baz\nfoo();\n",
+            "import foo = bar.baz",
+            "foo();\n",
+        ),
+        (
+            "ts import alias in a namespace",
+            "m.ts",
+            "namespace N { import z = M.z; }\n",
+            "import z = M.z;",
+            "namespace N { }\n",
+        ),
+        # Whitespace counts inside a string literal.
+        (
+            "c include, spaces in the name",
+            "m.c",
+            '#include "a  b.h"\nint x;\n',
+            '#include "a  b.h"',
+            "int x;\n",
+        ),
+        (
+            "js spaces in the string, others squeezed",
+            "m.js",
+            "import x from 'a  b';\nfoo();\n",
+            "import   x   from  'a  b';",
+            "foo();\n",
+        ),
+        (
+            "js escaped quote in the string",
+            "m.js",
+            'import x from "a\\"  b";\nfoo();\n',
+            'import  x  from "a\\"  b";',
+            "foo();\n",
+        ),
+        # A statement that shares its line leaves no space or `;` behind.
+        (
+            "py blank before `;`",
+            "m.py",
+            "import os ; import sys\n",
+            "import sys",
+            "import os\n",
+        ),
+        (
+            "py `;` after code and a comment",
+            "m.py",
+            "x = 1 ; import sys # c\n",
+            "import sys",
+            "x = 1 # c\n",
+        ),
+        ("rb after code", "m.rb", "puts 1; require 'a'\n", "require 'a'", "puts 1\n"),
+        (
+            "rb after code, with a comment",
+            "m.rb",
+            "puts 1; require 'a' # c\n",
+            "require 'a'",
+            "puts 1 # c\n",
+        ),
+        (
+            "rb the second of two",
+            "m.rb",
+            "require 'j'; require 'k'\n",
+            "require 'k'",
+            "require 'j'\n",
+        ),
+        (
+            "go a spec after a spec",
+            "m.go",
+            'package main\n\nimport (\n\t"a/b"; "c/d"\n)\n',
+            '"c/d"',
+            'package main\n\nimport (\n\t"a/b"\n)\n',
+        ),
+        (
+            "go a spec before a spec",
+            "m.go",
+            'package main\n\nimport (\n\t"a/b"; "c/d"\n)\n',
+            '"a/b"',
+            'package main\n\nimport (\n\t"c/d"\n)\n',
+        ),
+        (
+            "go a declaration after a declaration",
+            "m.go",
+            'package main\n\nimport "fmt"; import "os"\n',
+            'import "os"',
+            'package main\n\nimport "fmt"\n',
+        ),
+        (
+            "js the `;` of the code before stays",
+            "m.js",
+            "a(); import x from 'y'; // c\n",
+            "import x from 'y';",
+            "a(); // c\n",
+        ),
+        (
+            "js the `;` of the import before stays",
+            "m.js",
+            "import a from 'a'; import b from 'b';\n",
+            "import b from 'b';",
+            "import a from 'a';\n",
+        ),
+        # The `;` before the closing `)` of a block goes with its statement.
+        (
+            "go last spec of a one-line block",
+            "m.go",
+            'package main\n\nimport ("a"; "b" )\n',
+            '"b"',
+            'package main\n\nimport ("a")\n',
+        ),
+        (
+            "go middle spec of a one-line block",
+            "m.go",
+            'package main\n\nimport ("a"; "b"; "c")\n',
+            '"b"',
+            'package main\n\nimport ("a"; "c")\n',
+        ),
+        (
+            "go first spec of a one-line block",
+            "m.go",
+            'package main\n\nimport ("a"; "b")\n',
+            '"a"',
+            'package main\n\nimport ("b")\n',
+        ),
+        (
+            "py a comment that ends in `;`",
+            "m.py",
+            "x = 1; import os # a;\ny = 2\n",
+            "import os # a;",
+            "x = 1 # a;\ny = 2\n",
+        ),
+        (
+            "java the `;` of the import before stays",
+            "A.java",
+            "import a.B; import c.D;\nclass A {}\n",
+            "import c.D;",
+            "import a.B;\nclass A {}\n",
+        ),
+    ]
+    for label, name, source, text, expected in cases:
+        _exact(
+            f"remove_import ({label})",
+            _edit_result(name, source, lambda a, t=text: a.remove_import(t)),
+            expected,
+        )
+
+    # Line endings, the byte order mark and the final line break stay.
+    _exact(
+        "remove_import (CRLF file, several lines)",
+        _edit_result(
+            "m.js",
+            "import a from 'a';\nimport {\n  b,\n} from 'b';\nfoo();\n",
+            lambda a: a.remove_import("import {\n  b,\n} from 'b';"),
+            "\r\n",
+        ),
+        "import a from 'a';\r\nfoo();\r\n",
+    )
+    _exact(
+        "remove_import (CRLF file, one line)",
+        _edit_result(
+            "m.py",
+            "import os\nimport sys\nx = 1\n",
+            lambda a: a.remove_import("import os"),
+            "\r\n",
+        ),
+        "import sys\r\nx = 1\r\n",
+    )
+    _exact(
+        "remove_import (CRLF file, sharing a line)",
+        _edit_result(
+            "m.py",
+            "import os; x = 1\ny = 2\n",
+            lambda a: a.remove_import("import os"),
+            "\r\n",
+        ),
+        "x = 1\r\ny = 2\r\n",
+    )
+    _exact(
+        "remove_import (BOM kept)",
+        _edit_result(
+            "m.py", "\ufeffimport os\nx = 1\n", lambda a: a.remove_import("import os")
+        ),
+        "\ufeffx = 1\n",
+    )
+    _exact(
+        "remove_import (no final line break kept)",
+        _edit_result(
+            "m.py", "import os\nx = 1", lambda a: a.remove_import("import os")
+        ),
+        "x = 1",
+    )
+
+    # What is no import is refused, and the file stays as it was.
+    src = "import { a } from './a';\n\nfoo();\nbar();"
+    for label, name, source, text in [
+        ("js a call", "m.js", src, "foo();"),
+        ("py an assignment", "m.py", "import os\nx = 1\n", "x = 1"),
+        ("c a declaration", "m.c", "#include <a.h>\nint x;\n", "int x;"),
+        ("rb a call", "m.rb", "require 'a'\nputs 1\n", "puts 1"),
+        ("java a class", "A.java", "import a.B;\nclass A {}\n", "class A {}"),
+        (
+            "go a func",
+            "m.go",
+            'package main\n\nimport "fmt"\n\nfunc main() {}\n',
+            "func main() {}",
+        ),
+    ]:
+        result = _edit_result(name, source, lambda a, t=text: a.remove_import(t))
+        check(
+            f"remove_import (refuses {label})",
+            result,
+            f"REFUSED: '{text}' is not an import statement in ",
+        )
+        check(
+            f"remove_import (refuses {label}: file unchanged)",
+            "FILE CHANGED" if "[FILE CHANGED]" in result else "ok",
+            "ok",
+        )
+
+    # A line of an import over several lines is part of it; a line of imports
+    # and code names the imports; a string literal keeps its spaces.
+    js_multi = 'import {\n  b,\n  c,\n} from "bc";\nfoo();\n'
+    py_multi = "from m import (  # c1\n    a,  # c2\n    b,\n)\n"
+    go_block = 'package main\n\nimport (\n\t"a"\n)\n'
+    for label, name, source, text, message in [
+        (
+            "js the first line",
+            "m.js",
+            js_multi,
+            "import {",
+            "'import {' is part of the import statement at line 1; pass the whole statement (in <F>)",
+        ),
+        (
+            "js a middle line",
+            "m.js",
+            js_multi,
+            "b,",
+            "'b,' is part of the import statement at line 1; pass the whole statement (in <F>)",
+        ),
+        (
+            "js the last line",
+            "m.js",
+            js_multi,
+            '} from "bc";',
+            "'} from \"bc\";' is part of the import statement at line 1; pass the whole statement (in <F>)",
+        ),
+        (
+            "py the closing line",
+            "m.py",
+            py_multi,
+            ")",
+            "')' is part of the import statement at line 1; pass the whole statement (in <F>)",
+        ),
+        (
+            "py a line of an import",
+            "m.py",
+            "x = 1\nfrom x import (\n    a,\n)\n",
+            "a,",
+            "'a,' is part of the import statement at line 2; pass the whole statement (in <F>)",
+        ),
+        (
+            "go the opening line",
+            "m.go",
+            go_block,
+            "import (",
+            "'import (' is part of the import statement at line 3; pass the whole statement (in <F>)",
+        ),
+        (
+            "go the closing line",
+            "m.go",
+            go_block,
+            ")",
+            "')' is part of the import statement at line 3; pass the whole statement (in <F>)",
+        ),
+        (
+            "py an import and an assignment",
+            "m.py",
+            "import w; y = 2\n",
+            "import w; y = 2",
+            "'import w; y = 2' mixes import statements and other code on one line; pass one of its imports: 'import w' (in <F>)",
+        ),
+        (
+            "py two imports and a call",
+            "m.py",
+            "import a; f(); import b\n",
+            "import a; f(); import b",
+            (
+                "'import a; f(); import b' mixes import statements and other code on one line; "
+                "pass one of its imports: 'import a', 'import b' (in <F>)"
+            ),
+        ),
+        (
+            "py an import in an `if`",
+            "m.py",
+            "if x: import os\n",
+            "if x: import os",
+            "'if x: import os' mixes import statements and other code on one line; pass one of its imports: 'import os' (in <F>)",
+        ),
+        (
+            "js an import and a call",
+            "m.js",
+            "import a from 'a'; foo();\n",
+            "import a from 'a'; foo();",
+            (
+                "'import a from 'a'; foo();' mixes import statements and other code on one line; "
+                "pass one of its imports: 'import a from 'a'' (in <F>)"
+            ),
+        ),
+    ]:
+        result = _edit_result(name, source, lambda a, t=text: a.remove_import(t))
+        _exact(
+            f"remove_import (refuses {label})",
+            result.replace(os.path.join(TESTS_DIR, name), "<F>"),
+            f"REFUSED: {message}",
+        )
+    for label, name, source, text in [
+        ("c spaces in the name", "m.c", '#include "a b.h"\n', '#include "a  b.h"'),
+        (
+            "js spaces in the string",
+            "m.js",
+            "import x from 'a b';\n",
+            "import x from 'a  b';",
+        ),
+        (
+            "js fewer spaces in the string",
+            "m.js",
+            "import x from 'a  b';\n",
+            "import x from 'a b';",
+        ),
+        (
+            "js a brace and comma in the string",
+            "m.js",
+            "import x from '{ a, }';\n",
+            "import x from '{a}';",
+        ),
+    ]:
+        result = _edit_result(name, source, lambda a, t=text: a.remove_import(t))
+        _exact(
+            f"remove_import (refuses {label})",
+            result.replace(os.path.join(TESTS_DIR, name), "<F>"),
+            f"REFUSED: Import '{text}' not found in <F>",
+        )
+
+    # An import that is not there keeps its message; so does a file type
+    # without imports.
+    check(
+        "remove_import (not found)",
+        _edit_result("m.py", "import os\n", lambda a: a.remove_import("import sys")),
+        "REFUSED: Import 'import sys' not found in ",
+    )
+    check(
+        "remove_import (not found, several lines)",
+        _edit_result(
+            "m.js",
+            "import a from 'a';\n",
+            lambda a: a.remove_import("import {\n  b,\n} from 'b';"),
+        ),
+        "REFUSED: Import 'import {\n  b,\n} from 'b';' not found in ",
+    )
+    check(
+        "remove_import (not found, a Go spec that is not there)",
+        _edit_result("m.go", go, lambda a: a.remove_import('"io"')),
+        "REFUSED: Import '\"io\"' not found in ",
+    )
+    # A Ruby require that is part of a bigger statement is not one by itself:
+    # the call alone would leave `rescue nil`, `x = ` and the like behind.
+    for label, source in [
+        ("with `rescue`", "require 'a' rescue nil\nputs 1\n"),
+        ("with `if`", "require 'a' if x\nputs 1\n"),
+        ("assigned", "x = require 'a'\nputs 1\n"),
+    ]:
+        result = _edit_result("m.rb", source, lambda a: a.remove_import("require 'a'"))
+        check(
+            f"remove_import (rb require {label}, the call alone: not found)",
+            result,
+            "REFUSED: Import 'require 'a'' not found in ",
+        )
+        check(
+            f"remove_import (rb require {label}, the call alone: file unchanged)",
+            "FILE CHANGED" if "[FILE CHANGED]" in result else "ok",
+            "ok",
+        )
+    check(
+        "remove_import (a file type without imports)",
+        _edit_result("m.json", '{"a": 1}\n', lambda a: a.remove_import("import os")),
+        "REFUSED: remove_import is not supported for file type .json",
+    )
+
+
 def test_add_function_class():
     print("\n═══ add_top_level (functions + classes) ═══")
 
@@ -954,6 +2170,1180 @@ def test_list_symbols():
     check("cpp list_symbols: free function listed", outline, "function freeFunc")
 
 
+def test_feedback_jsonc_and_indent():
+    print(
+        "\n═══ JSONC trailing commas, and multi-line values indented to their key ═══"
+    )
+
+    # tree-sitter-json rejects the comma that JSONC allows after the last
+    # entry. A file that has one is parsed with it masked, so the edit guard
+    # works again; add_key and append_to_array keep the file's style (the new
+    # last entry gets a comma too, none is doubled) and delete_key and
+    # remove_from_array leave the style intact.
+    zed = (
+        '// Zed settings\n{\n  "theme": "One Dark", // theme\n  "lsp": {\n    "a": {\n      "x": 1,\n    },\n  },\n'
+        '  /* c */\n  "last": true,\n}\n'
+    )
+    zed_lsp_b = zed.replace(
+        '      "x": 1,\n    },\n', '      "x": 1,\n    },\n    "b": 2,\n'
+    )
+    # (label, file name, source, action, expected file text)
+    cases = [
+        (
+            "add_key a scalar to the Zed settings",
+            "t.json",
+            zed,
+            lambda a: a.add_key("", "new", "1"),
+            zed.replace('"last": true,\n', '"last": true,\n  "new": 1,\n'),
+        ),
+        (
+            "add_key an object, relative layout",
+            "t.json",
+            zed,
+            lambda a: a.add_key("", "obj", '{\n  "a": 1,\n  "b": [1, 2,],\n}'),
+            zed.replace(
+                '"last": true,\n',
+                '"last": true,\n  "obj": {\n    "a": 1,\n    "b": [1, 2,],\n  },\n',
+            ),
+        ),
+        (
+            "add_key an object, already indented",
+            "t.json",
+            zed,
+            lambda a: a.add_key("", "obj", '{\n    "a": 1\n  }'),
+            zed.replace(
+                '"last": true,\n', '"last": true,\n  "obj": {\n    "a": 1\n  },\n'
+            ),
+        ),
+        (
+            "add_key into a nested object",
+            "t.json",
+            zed,
+            lambda a: a.add_key("lsp", "b", "2"),
+            zed_lsp_b,
+        ),
+        (
+            "delete_key the last entry",
+            "t.json",
+            zed,
+            lambda a: a.delete_key("last"),
+            zed.replace('  "last": true,\n', ""),
+        ),
+        (
+            "delete_key a middle entry",
+            "t.json",
+            zed,
+            lambda a: a.delete_key("theme"),
+            zed.replace('  "theme": "One Dark", // theme\n', ""),
+        ),
+        (
+            "delete_key the only entry of an object",
+            "t.json",
+            zed,
+            lambda a: a.delete_key("lsp.a.x"),
+            zed.replace('"a": {\n      "x": 1,\n    },', '"a": {},'),
+        ),
+        (
+            "replace_value of the last entry",
+            "t.json",
+            zed,
+            lambda a: a.replace_value("last", "false"),
+            zed.replace('"last": true', '"last": false'),
+        ),
+        (
+            "add_key after comments on the entries' lines",
+            "t.json",
+            '{\n  "a": 1, // one\n  "b": 2, /* two */\n}\n',
+            lambda a: a.add_key("", "c", "3"),
+            '{\n  "a": 1, // one\n  "b": 2, /* two */\n  "c": 3,\n}\n',
+        ),
+        (
+            "delete_key with a comment after the trailing comma",
+            "t.json",
+            '{\n  "a": 1, // one\n  "b": 2, // two\n}\n',
+            lambda a: a.delete_key("b"),
+            '{\n  "a": 1, // one\n}\n',
+        ),
+        (
+            "delete_key the first of two, comments after commas",
+            "t.json",
+            '{\n  "a": 1, // one\n  "b": 2, // two\n}\n',
+            lambda a: a.delete_key("a"),
+            '{\n  "b": 2, // two\n}\n',
+        ),
+        (
+            "add_key inline",
+            "t.json",
+            '{"a": 1, "b": 2,}\n',
+            lambda a: a.add_key("", "c", "3"),
+            '{"a": 1, "b": 2, "c": 3,}\n',
+        ),
+        (
+            "delete_key inline, the last",
+            "t.json",
+            '{"a": 1, "b": 2,}\n',
+            lambda a: a.delete_key("b"),
+            '{"a": 1,}\n',
+        ),
+        (
+            "delete_key inline, the first",
+            "t.json",
+            '{"a": 1, "b": 2,}\n',
+            lambda a: a.delete_key("a"),
+            '{"b": 2,}\n',
+        ),
+        (
+            "delete_key inline, the only one",
+            "t.json",
+            '{"a": 1,}\n',
+            lambda a: a.delete_key("a"),
+            "{}\n",
+        ),
+        (
+            "append_to_array inline",
+            "t.json",
+            '{"a": [1, 2,]}\n',
+            lambda a: a.append_to_array("a", "3"),
+            '{"a": [1, 2, 3,]}\n',
+        ),
+        (
+            "append_to_array one per line",
+            "t.json",
+            '{"a": [\n  1,\n  2,\n]}\n',
+            lambda a: a.append_to_array("a", "3"),
+            '{"a": [\n  1,\n  2,\n  3,\n]}\n',
+        ),
+        (
+            "append_to_array after a commented element",
+            "t.json",
+            '{"a": [\n  1,\n  2, // two\n]}\n',
+            lambda a: a.append_to_array("a", "3"),
+            '{"a": [\n  1,\n  2, // two\n  3,\n]}\n',
+        ),
+        (
+            "remove_from_array the last",
+            "t.json",
+            '{"a": [\n  1,\n  2,\n]}\n',
+            lambda a: a.remove_from_array("a", "2"),
+            '{"a": [\n  1,\n]}\n',
+        ),
+        (
+            "remove_from_array a middle one",
+            "t.json",
+            '{"a": [\n  1,\n  2,\n  3,\n]}\n',
+            lambda a: a.remove_from_array("a", "2"),
+            '{"a": [\n  1,\n  3,\n]}\n',
+        ),
+        (
+            "remove_from_array inline, the last",
+            "t.json",
+            '{"a": [1, 2,]}\n',
+            lambda a: a.remove_from_array("a", "2"),
+            '{"a": [1,]}\n',
+        ),
+        (
+            "remove_from_array inline, the first",
+            "t.json",
+            '{"a": [1, 2,]}\n',
+            lambda a: a.remove_from_array("a", "1"),
+            '{"a": [2,]}\n',
+        ),
+        (
+            "remove_from_array the only element",
+            "t.json",
+            '{"a": [1,]}\n',
+            lambda a: a.remove_from_array("a", "1"),
+            '{"a": []}\n',
+        ),
+    ]
+    for label, name, source, action, expected in cases:
+        _exact(
+            f"JSONC trailing commas ({label})",
+            _edit_result(name, source, action),
+            expected,
+        )
+
+    # Trailing commas in nested containers, and a comma or brace inside a string.
+    nested = '{\n  "a": {\n    "x": [\n      1,\n    ],\n  },\n  "s": "a,}",\n}\n'
+    cases = [
+        (
+            "add_key beside nested ones",
+            lambda a: a.add_key("a", "y", "2"),
+            nested.replace("    ],\n", '    ],\n    "y": 2,\n'),
+        ),
+        (
+            "append_to_array in a nested array",
+            lambda a: a.append_to_array("a.x", "2"),
+            nested.replace("      1,\n", "      1,\n      2,\n"),
+        ),
+        (
+            "delete_key a container with trailing commas",
+            lambda a: a.delete_key("a"),
+            '{\n  "s": "a,}",\n}\n',
+        ),
+        (
+            "add_key after a string with a comma and brace",
+            lambda a: a.add_key("", "t", "1"),
+            nested.replace('"a,}",\n', '"a,}",\n  "t": 1,\n'),
+        ),
+    ]
+    for label, action, expected in cases:
+        _exact(
+            f"JSONC trailing commas ({label})",
+            _edit_result("t.json", nested, action),
+            expected,
+        )
+
+    # CRLF and a byte order mark.
+    crlf = '{\n  "a": 1, // one\n  "b": [\n    1,\n  ],\n}\n'
+    out = _edit_result(
+        "t.json", "\ufeff" + crlf, lambda a: a.add_key("", "c", "2"), "\r\n"
+    )
+    _exact(
+        "JSONC trailing commas (CRLF and a BOM, add_key)",
+        out,
+        ("\ufeff" + crlf.replace("  ],\n", '  ],\n  "c": 2,\n')).replace("\n", "\r\n"),
+    )
+    out = _edit_result("t.json", "\ufeff" + crlf, lambda a: a.delete_key("b"), "\r\n")
+    _exact(
+        "JSONC trailing commas (CRLF and a BOM, delete_key)",
+        out,
+        ("\ufeff" + '{\n  "a": 1, // one\n}\n').replace("\n", "\r\n"),
+    )
+    out = _edit_result("t.json", crlf, lambda a: a.append_to_array("b", "2"), "\r\n")
+    _exact(
+        "JSONC trailing commas (CRLF, append_to_array)",
+        out,
+        crlf.replace("    1,\n", "    1,\n    2,\n").replace("\n", "\r\n"),
+    )
+
+    # A doubled comma in the result is refused, with its position, and the
+    # file stays as it was.
+    two = '{\n  "a": 1,\n}\n'
+    for label, action in [
+        ("add_key value ending in a comma", lambda a: a.add_key("", "b", "2,")),
+        ("add_key value ending in two commas", lambda a: a.add_key("", "b", "2,,")),
+        ("replace_value a doubled comma", lambda a: a.replace_value("a", "[1,,]")),
+    ]:
+        result = _edit_result("t.json", "// c\n" + two, action)
+        _refused(f"JSONC doubled comma ({label})", result, "syntax error at line")
+        check(
+            f"JSONC doubled comma ({label}): names a line past the comment",
+            result,
+            "line 4" if "add_key" in label else "line 3",
+        )
+
+    # A strict JSON file, with no trailing comma, keeps refusing one.
+    for label, source, action in [
+        ("append_to_array", '{"a": [1, 2]}\n', lambda a: a.append_to_array("a", "3,")),
+        ("replace_value", '{"a": [1, 2]}\n', lambda a: a.replace_value("a", "[1,]")),
+        ("add_key", '{"a": 1}\n', lambda a: a.add_key("", "b", "[1,]")),
+        (
+            "add_key, a comment in the file",
+            '// c\n{"a": 1}\n',
+            lambda a: a.add_key("", "b", '{\n  "c": 1,\n}'),
+        ),
+    ]:
+        _refused(
+            f"strict JSON trailing comma ({label})",
+            _edit_result("t.json", source, action),
+            "syntax error",
+        )
+
+    # Multi-line values go to the depth of their key; relative and
+    # already-indented input give the same result, JSON strings stay as they are.
+    mcp = '{\n  "mcpServers": {\n    "x": {\n      "args": ["a"],\n      "b": 1\n    }\n  }\n}\n'
+    args = (
+        '{\n  "mcpServers": {\n    "x": {\n      "args": [\n        "-y",\n        "pkg  x"\n      ],\n'
+        '      "b": 1\n    }\n  }\n}\n'
+    )
+    for label, value in [
+        ("relative", '[\n  "-y",\n  "pkg  x"\n]'),
+        ("already indented", '[\n        "-y",\n        "pkg  x"\n      ]'),
+    ]:
+        _exact(
+            f"replace_value multi-line JSON ({label})",
+            _edit_result(
+                "t.json",
+                mcp,
+                lambda a, v=value: a.replace_value("mcpServers.x.args", v),
+            ),
+            args,
+        )
+    env = (
+        '{\n  "mcpServers": {\n    "x": {\n      "args": ["a"],\n      "b": 1,\n      "env": {\n        "A": 1,\n'
+        '        "B": {\n          "c": 2\n        }\n      }\n    }\n  }\n}\n'
+    )
+    for label, value in [
+        ("relative", '{\n  "A": 1,\n  "B": {\n    "c": 2\n  }\n}'),
+        (
+            "already indented",
+            '{\n        "A": 1,\n        "B": {\n          "c": 2\n        }\n      }',
+        ),
+        ("CRLF", '{\r\n  "A": 1,\r\n  "B": {\r\n    "c": 2\r\n  }\r\n}'),
+    ]:
+        _exact(
+            f"add_key multi-line JSON ({label})",
+            _edit_result(
+                "t.json", mcp, lambda a, v=value: a.add_key("mcpServers.x", "env", v)
+            ),
+            env,
+        )
+    _exact(
+        "add_key multi-line JSON (a file with CRLF)",
+        _edit_result(
+            "t.json",
+            mcp,
+            lambda a: a.add_key(
+                "mcpServers.x", "env", '{\n  "A": 1,\n  "B": {\n    "c": 2\n  }\n}'
+            ),
+            "\r\n",
+        ),
+        env.replace("\n", "\r\n"),
+    )
+    _exact(
+        "add_key multi-line JSON (an empty object)",
+        _edit_result(
+            "t.json",
+            '{\n  "a": {\n    "b": {}\n  }\n}\n',
+            lambda a: a.add_key("a.b", "c", '{\n  "d": 1\n}'),
+        ),
+        '{\n  "a": {\n    "b": {\n      "c": {\n        "d": 1\n      }\n    }\n  }\n}\n',
+    )
+    _exact(
+        "add_key multi-line JSON (an object on one line)",
+        _edit_result(
+            "t.json",
+            '{\n  "a": {"b": 1}\n}\n',
+            lambda a: a.add_key("a", "c", '{\n  "d": 1\n}'),
+        ),
+        '{\n  "a": {"b": 1, "c": {\n    "d": 1\n  }}\n}\n',
+    )
+    _exact(
+        "append_to_array multi-line JSON",
+        _edit_result(
+            "t.json",
+            '{\n  "a": [\n    1\n  ]\n}\n',
+            lambda a: a.append_to_array("a", '{\n  "k": 1,\n  "j": 2\n}'),
+        ),
+        '{\n  "a": [\n    1,\n    {\n      "k": 1,\n      "j": 2\n    }\n  ]\n}\n',
+    )
+    _exact(
+        "append_to_array multi-line JSON (already indented)",
+        _edit_result(
+            "t.json",
+            '{\n  "a": [\n    1\n  ]\n}\n',
+            lambda a: a.append_to_array("a", '{\n      "k": 1\n    }'),
+        ),
+        '{\n  "a": [\n    1,\n    {\n      "k": 1\n    }\n  ]\n}\n',
+    )
+    _exact(
+        "replace_value multi-line JSON (top level, nothing to indent)",
+        _edit_result(
+            "t.json", '{"a": 1}\n', lambda a: a.replace_value("a", '{\n  "b": 1\n}')
+        ),
+        '{"a": {\n  "b": 1\n}}\n',
+    )
+    _exact(
+        "replace_value multi-line JSON (tabs)",
+        _edit_result(
+            "t.json",
+            '{\n\t"a": {\n\t\t"b": 1\n\t}\n}\n',
+            lambda a: a.replace_value("a.b", "[\n  1,\n  [\n    2\n  ]\n]"),
+        ),
+        '{\n\t"a": {\n\t\t"b": [\n\t\t\t1,\n\t\t\t[\n\t\t\t\t2\n\t\t\t]\n\t\t]\n\t}\n}\n',
+    )
+    _exact(
+        "add_key multi-line JSON (tabs)",
+        _edit_result(
+            "t.json",
+            '{\n\t"a": {\n\t\t"b": 1\n\t}\n}\n',
+            lambda a: a.add_key("a", "c", '{\n  "d": 1\n}'),
+        ),
+        '{\n\t"a": {\n\t\t"b": 1,\n\t\t"c": {\n\t\t\t"d": 1\n\t\t}\n\t}\n}\n',
+    )
+    _exact(
+        "replace_value single-line JSON (unchanged)",
+        _edit_result(
+            "t.json",
+            mcp,
+            lambda a: a.replace_value("mcpServers.x.args", '["-y", "pkg"]'),
+        ),
+        mcp.replace('["a"]', '["-y", "pkg"]'),
+    )
+
+    # TOML: the same, visible when keys are indented under tables.
+    toml = 'title = "x"\n[server]\n  name = "a"\n  ports = [1]\n'
+    cases = [
+        (
+            "replace_value, indented key",
+            toml,
+            lambda a: a.replace_value("server.ports", "[\n  1,\n  2,\n]"),
+            'title = "x"\n[server]\n  name = "a"\n  ports = [\n    1,\n    2,\n  ]\n',
+        ),
+        (
+            "replace_value, already indented",
+            toml,
+            lambda a: a.replace_value("server.ports", "[\n    1,\n    2,\n  ]"),
+            'title = "x"\n[server]\n  name = "a"\n  ports = [\n    1,\n    2,\n  ]\n',
+        ),
+        (
+            "replace_value, unindented key",
+            "a = [1]\n",
+            lambda a: a.replace_value("a", "[\n  1,\n  2,\n]"),
+            "a = [\n  1,\n  2,\n]\n",
+        ),
+        (
+            "add_key, indented table",
+            toml,
+            lambda a: a.add_key("server", "opts", "[\n  1,\n  2,\n]"),
+            toml + "  opts = [\n    1,\n    2,\n  ]\n",
+        ),
+        (
+            "add_key, unindented table",
+            "[t]\nk = 1\n",
+            lambda a: a.add_key("t", "opts", "[\n  1,\n  2,\n]"),
+            "[t]\nk = 1\nopts = [\n  1,\n  2,\n]\n",
+        ),
+        (
+            "add_key, root",
+            "k = 1\n[t]\n",
+            lambda a: a.add_key("", "opts", "[\n  1,\n  2,\n]"),
+            "k = 1\nopts = [\n  1,\n  2,\n]\n[t]\n",
+        ),
+        (
+            "add_key, tabs",
+            "[t]\n\tk = 1\n",
+            lambda a: a.add_key("t", "opts", "[\n  1,\n  2,\n]"),
+            "[t]\n\tk = 1\n\topts = [\n\t\t1,\n\t\t2,\n\t]\n",
+        ),
+        (
+            "append_to_array",
+            "[t]\n  a = [\n    1,\n  ]\n",
+            lambda a: a.append_to_array("t.a", "2"),
+            "[t]\n  a = [\n    1,\n    2,\n  ]\n",
+        ),
+        (
+            "append_to_array, a multi-line element",
+            "[t]\n  a = [\n    [1],\n  ]\n",
+            lambda a: a.append_to_array("t.a", "[\n  2,\n  3\n]"),
+            "[t]\n  a = [\n    [1],\n    [\n      2,\n      3\n    ],\n  ]\n",
+        ),
+        (
+            "a value with a multi-line string is left alone",
+            toml,
+            lambda a: a.add_key("server", "txt", '"""\n  a\nb"""'),
+            toml + '  txt = """\n  a\nb"""\n',
+        ),
+        (
+            "replace_value with a multi-line string is left alone",
+            toml,
+            lambda a: a.replace_value("server.name", "'''\n  a\nb'''"),
+            toml.replace('"a"', "'''\n  a\nb'''"),
+        ),
+    ]
+    for label, source, action, expected in cases:
+        _exact(
+            f"multi-line TOML value ({label})",
+            _edit_result("t.toml", source, action),
+            expected,
+        )
+    _exact(
+        "multi-line TOML value (CRLF)",
+        _edit_result(
+            "t.toml",
+            toml,
+            lambda a: a.add_key("server", "opts", "[\n  1,\n  2,\n]"),
+            "\r\n",
+        ),
+        (toml + "  opts = [\n    1,\n    2,\n  ]\n").replace("\n", "\r\n"),
+    )
+
+    # Python dict and list literals, JS/TS object literals.
+    py = 'CFG = {\n    "a": 1,\n    "n": {\n        "z": 1,\n    },\n}\nL = [\n    1,\n]\n'
+    cases = [
+        (
+            "py add_key",
+            "t.py",
+            py,
+            lambda a: a.add_key(
+                "CFG", "'b'", '{\n  "x": 1,\n  "y": [\n    1,\n  ],\n}'
+            ),
+            py.replace(
+                "    },\n}",
+                '    },\n    \'b\': {\n      "x": 1,\n      "y": [\n        1,\n      ],\n    },\n}',
+            ),
+        ),
+        (
+            "py add_key, nested dict",
+            "t.py",
+            py,
+            lambda a: a.add_key('CFG."n"', "'y'", "[\n  1,\n  2,\n]"),
+            py.replace(
+                '        "z": 1,\n',
+                "        \"z\": 1,\n        'y': [\n          1,\n          2,\n        ],\n",
+            ),
+        ),
+        (
+            "py add_key, already indented",
+            "t.py",
+            py,
+            lambda a: a.add_key("CFG", "'b'", "[\n        1,\n    ]"),
+            py.replace("    },\n}", "    },\n    'b': [\n        1,\n    ],\n}"),
+        ),
+        (
+            "py replace_value of an entry",
+            "t.py",
+            py,
+            lambda a: a.replace_value('CFG."a"', '{\n  "x": 1,\n}'),
+            py.replace('"a": 1,', '"a": {\n      "x": 1,\n    },'),
+        ),
+        (
+            "py replace_value of a nested entry",
+            "t.py",
+            py,
+            lambda a: a.replace_value('CFG."n"."z"', '[\n  "x",\n  "y",\n]'),
+            py.replace('"z": 1,', '"z": [\n          "x",\n          "y",\n        ],'),
+        ),
+        (
+            "py replace_value of a variable, written as it is",
+            "t.py",
+            py,
+            lambda a: a.replace_value("L", "[\n        1,\n        2,\n    ]"),
+            'CFG = {\n    "a": 1,\n    "n": {\n        "z": 1,\n    },\n}\nL = [\n        1,\n        2,\n    ]\n',
+        ),
+        (
+            "py replace_value of an indented variable",
+            "t.py",
+            "class K:\n    x = 1\n",
+            lambda a: a.replace_value("K.x", "[\n  1,\n  2,\n]"),
+            "class K:\n    x = [\n      1,\n      2,\n    ]\n",
+        ),
+        (
+            "py append_to_array",
+            "t.py",
+            py,
+            lambda a: a.append_to_array("L", '{\n  "x": 1,\n}'),
+            py.replace("    1,\n]", '    1,\n    {\n      "x": 1,\n    },\n]'),
+        ),
+        (
+            "py add_key, tabs",
+            "t.py",
+            py.replace("    ", "\t"),
+            lambda a: a.add_key(
+                "CFG", "'b'", '{\n  "x": 1,\n  "y": {\n    "q": 1\n  },\n}'
+            ),
+            py.replace("    ", "\t").replace(
+                "\t},\n}",
+                '\t},\n\t\'b\': {\n\t\t"x": 1,\n\t\t"y": {\n\t\t\t"q": 1\n\t\t},\n\t},\n}',
+            ),
+        ),
+        (
+            "py a triple-quoted string is left alone",
+            "t.py",
+            py,
+            lambda a: a.add_key("CFG", "'s'", '"""\n  t\n"""'),
+            py.replace("    },\n}", '    },\n    \'s\': """\n  t\n""",\n}'),
+        ),
+        (
+            "py replace_value with a triple-quoted string is left alone",
+            "t.py",
+            py,
+            lambda a: a.replace_value("L", "[\n  '''a\n  b''',\n]"),
+            py.replace("[\n    1,\n]", "[\n  '''a\n  b''',\n]"),
+        ),
+        (
+            "js add_key",
+            "t.js",
+            "const A = {\n  a: {\n    b: 1,\n  },\n};\n",
+            lambda a: a.add_key("A.a", "c", "{\n  x: 1,\n  y: [\n    1,\n  ],\n}"),
+            "const A = {\n  a: {\n    b: 1,\n    c: {\n      x: 1,\n      y: [\n        1,\n      ],\n    },\n  },\n};\n",
+        ),
+        (
+            "js replace_value of an entry",
+            "t.js",
+            "const A = {\n  a: {\n    b: 1,\n  },\n};\n",
+            lambda a: a.replace_value("A.a.b", "{\n  x: 1,\n}"),
+            "const A = {\n  a: {\n    b: {\n      x: 1,\n    },\n  },\n};\n",
+        ),
+        (
+            "ts replace_value of a field",
+            "t.ts",
+            "class K {\n  x = {\n    a: 1,\n  };\n}\n",
+            lambda a: a.replace_value("K.x", "{\n  b: [\n    1,\n  ],\n}"),
+            "class K {\n  x = {\n    b: [\n      1,\n    ],\n  };\n}\n",
+        ),
+        (
+            "js a template literal is left alone",
+            "t.js",
+            "const A = {\n  a: 1,\n};\n",
+            lambda a: a.replace_value("A.a", "`x\n  y`"),
+            "const A = {\n  a: `x\n  y`,\n};\n",
+        ),
+        (
+            "js add_key, a template literal is left alone",
+            "t.js",
+            "const A = {\n  a: 1,\n};\n",
+            lambda a: a.add_key("A", "t", "`x\n  y`"),
+            "const A = {\n  a: 1,\n  t: `x\n  y`,\n};\n",
+        ),
+    ]
+    for label, name, source, action, expected in cases:
+        _exact(
+            f"multi-line value ({label})", _edit_result(name, source, action), expected
+        )
+    _exact(
+        "multi-line value (py CRLF)",
+        _edit_result(
+            "t.py", py, lambda a: a.add_key("CFG", "'b'", "[\n  1,\n]"), "\r\n"
+        ),
+        py.replace("    },\n}", "    },\n    'b': [\n      1,\n    ],\n}").replace(
+            "\n", "\r\n"
+        ),
+    )
+    # A line of slashes, or many block comments in a row, after a comma must
+    # not make the trailing-comma scan backtrack for ever (a banner comment
+    # in a settings file took exponential time once).
+    import time
+
+    banner = '{\n  "a": 1,\n  ' + "/" * 80 + "\n  /**/ " * 40 + '"b": 2,\n}\n'
+    started = time.time()
+    out = _edit_result("t.json", banner, lambda a: a.add_key("", "c", "3"))
+    _exact(
+        "JSONC trailing commas (a banner of slashes, many block comments)",
+        out,
+        banner.replace('"b": 2,\n', '"b": 2,\n  "c": 3,\n'),
+    )
+    check(
+        "JSONC trailing commas (the banner is scanned in linear time)",
+        "fast" if time.time() - started < 10 else "slow",
+        "fast",
+    )
+
+    import re
+
+    # Large files: the trailing-comma bookkeeping takes time linear in the
+    # file (tried against every entry for every comma, a 20000-element array
+    # took 24 s to append to and a 20000-entry object 13 s to add a key to).
+    # Two sizes are timed against each other rather than against a fixed
+    # limit, so a busy machine does not fail the check: four times the
+    # entries take about four times as long, where the quadratic version
+    # took sixteen times as long.
+    def array_of(n):
+        rows = "".join(f'  {{"a": {i}, "b": [1,2,],}},\n' for i in range(n))
+        return '{"a": [\n' + rows + "]}\n"
+
+    def object_of(n):
+        rows = "".join(
+            f'  "k{i}": {{"a": [1, 2, 3,], "b": "x,]"}},\n' for i in range(n)
+        )
+        return "{\n" + rows + "}\n"
+
+    def best_time(source, op):
+        best, out = None, None
+        for _ in range(2):
+            started = time.perf_counter()
+            out = _edit_result("t.json", source, op)
+            took = time.perf_counter() - started
+            best = took if best is None else min(best, took)
+        return out, best
+
+    def in_linear_time(label, make, op):
+        _, small = best_time(make(4000), op)
+        out, large = best_time(make(16000), op)
+        ratio = large / max(small, 1e-3)
+        check(
+            f"JSONC trailing commas ({label}, linear time)",
+            "linear" if ratio < 8 else f"{ratio:.1f}x the time for 4x the entries",
+            "linear",
+        )
+        return out
+
+    big, wide = array_of(16000), object_of(16000)
+    out = in_linear_time(
+        "a large array, append_to_array",
+        array_of,
+        lambda a: a.append_to_array("a", '{"x": 1}'),
+    )
+    _exact(
+        "JSONC trailing commas (a large array, append_to_array)",
+        out,
+        big[:-3] + '  {"x": 1},\n]}\n',
+    )
+    out = in_linear_time(
+        "a large array, remove_from_array",
+        array_of,
+        lambda a: a.remove_from_array("a", '{"a": 5, "b": [1,2,],}'),
+    )
+    _exact(
+        "JSONC trailing commas (a large array, remove_from_array)",
+        out,
+        big.replace('  {"a": 5, "b": [1,2,],},\n', "", 1),
+    )
+    out = in_linear_time(
+        "a large object, add_key", object_of, lambda a: a.add_key("", "zz", "1")
+    )
+    _exact(
+        "JSONC trailing commas (a large object, add_key)",
+        out,
+        wide[:-2] + '  "zz": 1,\n}\n',
+    )
+    out = in_linear_time(
+        "a large object, delete_key", object_of, lambda a: a.delete_key("k5")
+    )
+    _exact(
+        "JSONC trailing commas (a large object, delete_key)",
+        out,
+        wide.replace('  "k5": {"a": [1, 2, 3,], "b": "x,]"},\n', ""),
+    )
+
+    # The scan for trailing commas reads the source once, so a block comment
+    # that is never closed does not make it rescan to the end for each comma
+    # (64 KB of `1,/*` took 13 s on every JSON parse).
+    from ast_editor.parser import json_trailing_comma_offsets
+
+    started = time.perf_counter()
+    offsets = json_trailing_comma_offsets(b"[" + b"1,/*" * 16000)
+    slow = time.perf_counter() - started
+    _exact(
+        "trailing comma scan (many commas before an unterminated block comment)",
+        repr(offsets),
+        "[]",
+    )
+    check(
+        "trailing comma scan (an unterminated block comment, is fast)",
+        "fast" if slow < 5 else f"slow, {slow:.1f}s",
+        "fast",
+    )
+    started = time.perf_counter()
+    out = _edit_result("t.json", "[" + "1,/*" * 16000 + "\n", lambda a: None)
+    slow = time.perf_counter() - started
+    check(
+        "trailing comma scan (a parser for such a file, is fast)",
+        "fast" if slow < 5 else f"slow, {slow:.1f}s",
+        "fast",
+    )
+    # Nor does a `"` that no string follows rescan its line for each later
+    # `"`: a line of escaped quotes with no closing one took 20 s per 60 KB.
+    for label, data, expected in [
+        ("escaped quotes, never closed", b"[1," + b'"' + b'\\"' * 30000, []),
+        (
+            "escaped quotes, never closed, then a trailing comma",
+            b'["' + b'\\"' * 30000 + b"\n2,]",
+            [60004],
+        ),
+        ("quotes with commas, never closed", b"[" + b'",' * 20000 + b"]", [40000]),
+    ]:
+        started = time.perf_counter()
+        offsets = json_trailing_comma_offsets(data)
+        slow = time.perf_counter() - started
+        _exact(f"trailing comma scan ({label})", repr(offsets), repr(expected))
+        check(
+            f"trailing comma scan ({label}, is fast)",
+            "fast" if slow < 5 else f"slow, {slow:.1f}s",
+            "fast",
+        )
+    for label, data, expected in [
+        ("a comment closed after the comma", b"[1,/* c */]", [2]),
+        ("a comment never closed", b"[1,/* c ]", []),
+        ("a comma, a line comment and a block comment", b"[1,2,/* a */ // b\n]", [4]),
+        (
+            "commas in a string and in comments are no trailing commas",
+            b'["a,]", 1, /* , */ // ,\n]',
+            [9],
+        ),
+        ("only the last of two commas", b"[1,,]", [3]),
+        ("nested containers", b'{"a": [1,], "b": {"c": 2,},}', [8, 24, 26]),
+        ("a closed comment after an unterminated one's start is none", b"[1,/*/ ]", []),
+        ("an unterminated comment after a trailing comma", b"[1,]/* c", [2]),
+    ]:
+        _exact(
+            f"trailing comma scan ({label})",
+            repr(json_trailing_comma_offsets(data)),
+            repr(expected),
+        )
+
+    # A value is written without the line breaks around it, in JSON, TOML,
+    # Python and JS/TS, for replace_value, add_key and append_to_array alike:
+    # no blank line after '42\n', no 'key: ' with nothing after it.
+    b6 = '{\n  "a": 1,\n  "b": {\n    "c": 2\n  },\n  "d": 4\n}\n'
+    obj = '{\n  "x": 1\n}'
+    cases = [
+        (
+            "replace_value, a trailing break",
+            "t.json",
+            b6,
+            lambda a: a.replace_value("b.c", "42\n"),
+            b6.replace('"c": 2', '"c": 42'),
+        ),
+        (
+            "replace_value, a leading break",
+            "t.json",
+            b6,
+            lambda a: a.replace_value("b.c", "\n42"),
+            b6.replace('"c": 2', '"c": 42'),
+        ),
+        (
+            "replace_value, CRLF breaks both ends",
+            "t.json",
+            b6,
+            lambda a: a.replace_value("b.c", "\r\n42\r\n\r\n"),
+            b6.replace('"c": 2', '"c": 42'),
+        ),
+        (
+            "replace_value, a multi-line value and a trailing break",
+            "t.json",
+            b6,
+            lambda a: a.replace_value("b.c", obj + "\n"),
+            b6.replace('"c": 2', '"c": {\n      "x": 1\n    }'),
+        ),
+        (
+            "add_key, a leading break",
+            "t.json",
+            b6,
+            lambda a: a.add_key("b", "k", "\n" + obj),
+            b6.replace('"c": 2\n', '"c": 2,\n    "k": {\n      "x": 1\n    }\n'),
+        ),
+        (
+            "add_key, a trailing break",
+            "t.json",
+            b6,
+            lambda a: a.add_key("b", "k", "1\n"),
+            b6.replace('"c": 2\n', '"c": 2,\n    "k": 1\n'),
+        ),
+        (
+            "add_key, breaks and blank lines both ends",
+            "t.json",
+            b6,
+            lambda a: a.add_key("", "z", "\n\n7\n\n  "),
+            b6.replace('"d": 4\n', '"d": 4,\n  "z": 7\n'),
+        ),
+        (
+            "append_to_array, a trailing break",
+            "t.json",
+            '{"a": [1]}\n',
+            lambda a: a.append_to_array("a", "2\n"),
+            '{"a": [1, 2]}\n',
+        ),
+        (
+            "append_to_array, a multi-line element and breaks",
+            "t.json",
+            '{\n  "a": [\n    1\n  ]\n}\n',
+            lambda a: a.append_to_array("a", '\n{\n  "k": 1\n}\n'),
+            '{\n  "a": [\n    1,\n    {\n      "k": 1\n    }\n  ]\n}\n',
+        ),
+        (
+            "toml add_key into an inline table, a trailing break",
+            "t.toml",
+            "[tool.x]\ninline = { a = 1, b = 2 }\n",
+            lambda a: a.add_key("tool.x.inline", "new", "[1, 2]\n"),
+            "[tool.x]\ninline = { a = 1, b = 2, new = [1, 2] }\n",
+        ),
+        (
+            "toml add_key into an inline table, a leading break",
+            "t.toml",
+            "[tool.x]\ninline = { a = 1, b = 2 }\n",
+            lambda a: a.add_key("tool.x.inline", "new", "\n[1, 2]"),
+            "[tool.x]\ninline = { a = 1, b = 2, new = [1, 2] }\n",
+        ),
+        (
+            "toml add_key, a multi-line array and a trailing break",
+            "t.toml",
+            "[tool.x]\ninline = 1\n",
+            lambda a: a.add_key("tool.x", "y", "[\n  1,\n  2,\n]\n"),
+            "[tool.x]\ninline = 1\ny = [\n  1,\n  2,\n]\n",
+        ),
+        (
+            "toml replace_value, breaks both ends",
+            "t.toml",
+            "[a]\nx = 1\n",
+            lambda a: a.replace_value("a.x", "\n7\n"),
+            "[a]\nx = 7\n",
+        ),
+        (
+            "toml append_to_array, a trailing break",
+            "t.toml",
+            "[a]\nx = [1]\n",
+            lambda a: a.append_to_array("a.x", "2\n"),
+            "[a]\nx = [1, 2]\n",
+        ),
+        (
+            "py replace_value, breaks both ends",
+            "t.py",
+            "class A:\n    X = 1\n",
+            lambda a: a.replace_value("A.X", "\n42\n"),
+            "class A:\n    X = 42\n",
+        ),
+        (
+            "py add_key, breaks both ends",
+            "t.py",
+            "D = {\n    'a': 1,\n}\n",
+            lambda a: a.add_key("D", "'k'", "\n[1]\n"),
+            "D = {\n    'a': 1,\n    'k': [1],\n}\n",
+        ),
+        (
+            "py append_to_array, a trailing break",
+            "t.py",
+            "L = [\n    1,\n]\n",
+            lambda a: a.append_to_array("L", "3\n"),
+            "L = [\n    1,\n    3,\n]\n",
+        ),
+        (
+            "js add_key, breaks both ends",
+            "t.js",
+            "const A = {\n  a: 1,\n};\n",
+            lambda a: a.add_key("A", "b", "\n2\n"),
+            "const A = {\n  a: 1,\n  b: 2,\n};\n",
+        ),
+        (
+            "js replace_value, a trailing break",
+            "t.js",
+            "const A = {\n  a: 1,\n};\n",
+            lambda a: a.replace_value("A.a", "5\n"),
+            "const A = {\n  a: 5,\n};\n",
+        ),
+    ]
+    for label, name, source, action, expected in cases:
+        _exact(
+            f"value line breaks ({label})", _edit_result(name, source, action), expected
+        )
+
+    # A TOML edit that the standard library's parser would reject, in a file
+    # that it accepts, is refused: tree-sitter-toml is looser than TOML 1.0.
+    # A file it rejects already is not guarded.
+    for label, action in [
+        ("add_key", lambda a: a.add_key("a", "d", "2023-02-30")),
+        ("replace_value", lambda a: a.replace_value("a.x", "2023-02-30")),
+        ("append_to_array", lambda a: a.append_to_array("a.y", "2023-02-30")),
+    ]:
+        out = _edit_result("t.toml", "[a]\nx = 1\ny = [1]\n", action)
+        _refused(
+            f"TOML 1.0 (a result tomllib rejects, {label})",
+            out,
+            "would not be valid TOML (Invalid date or datetime",
+        )
+    _exact(
+        "TOML 1.0 (a file tomllib rejects already is not guarded)",
+        _edit_result(
+            "t.toml", "[a]\nx = 1\ny = 2023-02-30\n", lambda a: a.add_key("a", "d", "1")
+        ),
+        "[a]\nx = 1\ny = 2023-02-30\nd = 1\n",
+    )
+    _refused(
+        "TOML 1.0 (a multi-line inline table inside an inline table)",
+        _edit_result(
+            "t.toml",
+            "[a]\nx = { c = 0 }\n",
+            lambda a: a.add_key("a.x", "k", "{\n  d = 1\n}"),
+        ),
+        "Edit refused",
+    )
+
+    # A comment between the last entry and its comma goes with the entry.
+    cases = [
+        (
+            "add_key",
+            '{\n  "a": 1 /* c */,\n}\n',
+            lambda a: a.add_key("", "b", "2"),
+            '{\n  "a": 1 /* c */,\n  "b": 2,\n}\n',
+        ),
+        (
+            "add_key, no trailing comma",
+            '{\n  "a": 1 /* c */,\n  "b": 2\n}\n',
+            lambda a: a.add_key("", "c", "3"),
+            '{\n  "a": 1 /* c */,\n  "b": 2,\n  "c": 3\n}\n',
+        ),
+        (
+            "add_key, a line comment",
+            '{\n  "a": 1 // c\n  ,\n}\n',
+            lambda a: a.add_key("", "b", "2"),
+            '{\n  "a": 1 // c\n  ,\n  "b": 2,\n}\n',
+        ),
+        (
+            "append_to_array inline",
+            '{\n  "a": [1 /* c */, ],\n}\n',
+            lambda a: a.append_to_array("a", "2"),
+            '{\n  "a": [1 /* c */, 2, ],\n}\n',
+        ),
+        (
+            "append_to_array one per line",
+            '{\n  "a": [\n    1 /* c */,\n  ],\n}\n',
+            lambda a: a.append_to_array("a", "2"),
+            '{\n  "a": [\n    1 /* c */,\n    2,\n  ],\n}\n',
+        ),
+        (
+            "delete_key the last",
+            '{\n  "a": 1 /* c */,\n  "b": 2 /* d */,\n}\n',
+            lambda a: a.delete_key("b"),
+            '{\n  "a": 1 /* c */,\n}\n',
+        ),
+        (
+            "delete_key the first",
+            '{\n  "a": 1 /* c */,\n  "b": 2 /* d */,\n}\n',
+            lambda a: a.delete_key("a"),
+            '{\n  "b": 2 /* d */,\n}\n',
+        ),
+        (
+            "remove_from_array a middle element on one line",
+            '{"a": [1 /* c */, 2 /* d */, 3]}\n',
+            lambda a: a.remove_from_array("a", "2"),
+            '{"a": [1 /* c */, 3]}\n',
+        ),
+        (
+            "remove_from_array the first on one line",
+            '{"a": [1 /* c */, 2 /* d */, 3]}\n',
+            lambda a: a.remove_from_array("a", "1"),
+            '{"a": [2 /* d */, 3]}\n',
+        ),
+        (
+            "remove_from_array a middle element with a trailing comma",
+            '{"a": [1, 2 /* d */, 3,]}\n',
+            lambda a: a.remove_from_array("a", "2"),
+            '{"a": [1, 3,]}\n',
+        ),
+    ]
+    for label, source, action, expected in cases:
+        _exact(
+            f"JSONC comment before the comma ({label})",
+            _edit_result("t.json", source, action),
+            expected,
+        )
+    _exact(
+        "comment before the comma (py list append_to_array)",
+        _edit_result(
+            "t.py",
+            "L = [\n    1  # c\n    ,\n]\n",
+            lambda a: a.append_to_array("L", "2"),
+        ),
+        "L = [\n    1  # c\n    ,\n    2,\n]\n",
+    )
+    _exact(
+        "comment before the comma (py add_parameter)",
+        _edit_result(
+            "t.py",
+            "def f(\n    a  # c\n    ,\n):\n    pass\n",
+            lambda a: a.add_parameter("f", "b"),
+        ),
+        "def f(\n    a  # c\n    ,\n    b,\n):\n    pass\n",
+    )
+    _exact(
+        "comment before the comma (js add_parameter)",
+        _edit_result(
+            "t.js",
+            "function f(\n  a /* c */,\n) {}\n",
+            lambda a: a.add_parameter("f", "b"),
+        ),
+        "function f(\n  a /* c */,\n  b,\n) {}\n",
+    )
+
+    # A multi-line value reads as relative to its first line when a later line
+    # is indented less than the line it goes on, and goes in as written when
+    # each is that deep: hanging alignment keeps its column. Tabs and spaces
+    # follow the file, never spaces before a tab.
+    pre = '[\n      "a"\n    ]'
+    cases = [
+        (
+            "py relative",
+            "t.py",
+            "class A:\n    X = 1\n",
+            lambda a: a.replace_value("A.X", '[\n  "a"\n]'),
+            'class A:\n    X = [\n      "a"\n    ]\n',
+        ),
+        (
+            "py pre-indented",
+            "t.py",
+            "class A:\n    X = 1\n",
+            lambda a: a.replace_value("A.X", pre),
+            'class A:\n    X = [\n      "a"\n    ]\n',
+        ),
+        (
+            "py hanging, less indented than the key",
+            "t.py",
+            "class A:\n    X = 1\n",
+            lambda a: a.replace_value("A.X", "f(1,\n  2)"),
+            "class A:\n    X = f(1,\n      2)\n",
+        ),
+        (
+            "py hanging, aligned under the first line",
+            "t.py",
+            "D = {\n    'a': 1,\n}\n",
+            lambda a: a.add_key("D", "'k'", "('a'\n       'b')"),
+            "D = {\n    'a': 1,\n    'k': ('a'\n       'b'),\n}\n",
+        ),
+        (
+            "py hanging, replace_value",
+            "t.py",
+            "class A:\n    X = 1\n",
+            lambda a: a.replace_value("A.X", "f(1,\n      2)"),
+            "class A:\n    X = f(1,\n      2)\n",
+        ),
+        (
+            "py at the top level, written as it is",
+            "t.py",
+            "L = 1\n",
+            lambda a: a.replace_value("L", "[\n        1,\n    ]"),
+            "L = [\n        1,\n    ]\n",
+        ),
+        (
+            "json tabs in a 4-space file",
+            "t.json",
+            '{\n    "a": 1\n}\n',
+            lambda a: a.add_key("", "c", '{\n\t"x": [\n\t\t1\n\t]\n}'),
+            '{\n    "a": 1,\n    "c": {\n        "x": [\n            1\n        ]\n    }\n}\n',
+        ),
+        (
+            "json tabs in a 2-space file",
+            "t.json",
+            '{\n  "a": {\n    "b": 1\n  }\n}\n',
+            lambda a: a.add_key("a", "c", '{\n\t"x": [\n\t\t1\n\t]\n}'),
+            '{\n  "a": {\n    "b": 1,\n    "c": {\n      "x": [\n        1\n      ]\n    }\n  }\n}\n',
+        ),
+        (
+            "json tabs, a tab file",
+            "t.json",
+            '{\n\t"a": 1\n}\n',
+            lambda a: a.add_key("", "c", '{\n\t"x": [\n\t\t1\n\t]\n}'),
+            '{\n\t"a": 1,\n\t"c": {\n\t\t"x": [\n\t\t\t1\n\t\t]\n\t}\n}\n',
+        ),
+        (
+            "json spaces, a tab file",
+            "t.json",
+            '{\n\t"a": 1\n}\n',
+            lambda a: a.add_key("", "c", '{\n  "x": [\n    1\n  ]\n}'),
+            '{\n\t"a": 1,\n\t"c": {\n\t\t"x": [\n\t\t\t1\n\t\t]\n\t}\n}\n',
+        ),
+        (
+            "py tabs in a 4-space class",
+            "t.py",
+            "class A:\n    X = 1\n",
+            lambda a: a.replace_value("A.X", "[\n\t1,\n]"),
+            "class A:\n    X = [\n        1,\n    ]\n",
+        ),
+        (
+            "py tabs in a 2-space dict",
+            "t.py",
+            "D = {\n  'a': 1,\n}\n",
+            lambda a: a.add_key("D", "'k'", '{\n\t"x": 1\n}'),
+            "D = {\n  'a': 1,\n  'k': {\n    \"x\": 1\n  },\n}\n",
+        ),
+        (
+            "toml tabs in a space file",
+            "t.toml",
+            "[t]\n  k = 1\n",
+            lambda a: a.add_key("t", "o", "[\n\t1,\n\t2,\n]"),
+            "[t]\n  k = 1\n  o = [\n    1,\n    2,\n  ]\n",
+        ),
+    ]
+    for label, name, source, action, expected in cases:
+        out = _edit_result(name, source, action)
+        _exact(f"multi-line value indentation ({label})", out, expected)
+        check(
+            f"multi-line value indentation ({label}): no spaces before a tab",
+            "bad" if re.search(r"^ +\t", out, re.MULTILINE) else "ok",
+            "ok",
+        )
+
+
 def test_get_signature():
     print("\n═══ get_signature ═══")
 
@@ -976,6 +3366,509 @@ def test_get_signature():
 # ──────────────────────────────────────────────
 # Phase A: prepend_to_body / append_to_body
 # ──────────────────────────────────────────────
+
+
+def test_feedback_snippet_indentation():
+    print(
+        "\n═══ replace_in_body: indentation carried to the new text, and a kept line break ═══"
+    )
+
+    # An exact match that starts its line and took indentation with it (the
+    # old snippet's first line is indented) puts a new snippet whose first
+    # line has none at that indentation, its later lines keeping theirs
+    # relative to the first; text in a string, a partial indentation and a
+    # mid-line match stay as written. A match that took its line's break
+    # keeps it when new_snippet has none.
+    py = "def run():\n    start()\n    finish()\n"
+    nested = "def run():\n    if a:\n        start()\n        finish()\n"
+    js = "function run() {\n  start();\n  finish();\n}\n"
+    deep_js = "function run() {\n  start();\n  if (a) {\n    finish();\n  }\n}\n"
+    rb = "def run\n  start\n  finish\nend\n"
+    go = "package main\n\nfunc run() {\n\tstart()\n\tfinish()\n}\n"
+    c = "void run(void) {\n    start();\n    finish();\n}\n"
+    java = (
+        "class A {\n    void run() {\n        start();\n        finish();\n    }\n}\n"
+    )
+    rep = lambda t, old, new: lambda a: a.replace_in_body(t, old, new)
+    # (label, file name, source, action, expected file text)
+    cases = [
+        # indentation carried
+        (
+            "py (reported)",
+            "k.py",
+            py,
+            rep("run", "    finish()", "done()"),
+            "def run():\n    start()\n    done()\n",
+        ),
+        (
+            "py, unchanged: the snippet without its indentation",
+            "k.py",
+            py,
+            rep("run", "finish()", "done()"),
+            "def run():\n    start()\n    done()\n",
+        ),
+        (
+            "py, unchanged: both indented",
+            "k.py",
+            py,
+            rep("run", "    finish()", "    done()"),
+            "def run():\n    start()\n    done()\n",
+        ),
+        (
+            "py, several lines in the new snippet",
+            "k.py",
+            py,
+            rep("run", "    finish()", "if x:\n    done()\nelse:\n    other()"),
+            "def run():\n    start()\n    if x:\n        done()\n    else:\n        other()\n",
+        ),
+        (
+            "py, a blank line inside the new snippet",
+            "k.py",
+            py,
+            rep("run", "    finish()", "a()\n\nb()"),
+            "def run():\n    start()\n    a()\n\n    b()\n",
+        ),
+        (
+            "py, several lines in the old snippet",
+            "k.py",
+            py,
+            rep("run", "    start()\n    finish()", "a()\nb()"),
+            "def run():\n    a()\n    b()\n",
+        ),
+        (
+            "py, old several lines, new several lines (refused before)",
+            "k.py",
+            py,
+            rep("run", "    start()\n    finish()", "if x:\n    a()\nb()"),
+            "def run():\n    if x:\n        a()\n    b()\n",
+        ),
+        (
+            "py, one line becomes several, the old one in a block",
+            "k.py",
+            nested,
+            rep("run", "        finish()", "for i in x:\n    done(i)"),
+            "def run():\n    if a:\n        start()\n        for i in x:\n            done(i)\n",
+        ),
+        (
+            "py, nested block, 8 spaces",
+            "k.py",
+            nested,
+            rep("run", "        finish()", "done()"),
+            "def run():\n    if a:\n        start()\n        done()\n",
+        ),
+        (
+            "py, tabs stay tabs",
+            "k.py",
+            "def run():\n\tstart()\n\tif a:\n\t\tfinish()\n",
+            rep("run", "\t\tfinish()", "done()"),
+            "def run():\n\tstart()\n\tif a:\n\t\tdone()\n",
+        ),
+        (
+            "py, tabs, several lines",
+            "k.py",
+            "def run():\n\tstart()\n\tfinish()\n",
+            rep("run", "\tfinish()", "if x:\n\tdone()"),
+            "def run():\n\tstart()\n\tif x:\n\t\tdone()\n",
+        ),
+        (
+            "py, text in a string stays as written",
+            "k.py",
+            'def f():\n    s = """\n    finish()\n    """\n    return s\n',
+            rep("f", "    finish()", "done()"),
+            'def f():\n    s = """\ndone()\n    """\n    return s\n',
+        ),
+        (
+            "js",
+            "k.js",
+            js,
+            rep("run", "  finish();", "done();"),
+            "function run() {\n  start();\n  done();\n}\n",
+        ),
+        (
+            "js, several lines",
+            "k.js",
+            js,
+            rep("run", "  finish();", "if (x) {\n  done();\n}"),
+            "function run() {\n  start();\n  if (x) {\n    done();\n  }\n}\n",
+        ),
+        (
+            "js, nested block",
+            "k.js",
+            deep_js,
+            rep("run", "    finish();", "done();\nmore();"),
+            "function run() {\n  start();\n  if (a) {\n    done();\n    more();\n  }\n}\n",
+        ),
+        (
+            "js, a partial indentation stays as written",
+            "k.js",
+            deep_js,
+            rep("run", "    finish();", "  done();"),
+            "function run() {\n  start();\n  if (a) {\n  done();\n  }\n}\n",
+        ),
+        (
+            "js, a deeper indentation stays as written",
+            "k.js",
+            js,
+            rep("run", "  finish();", "      done();"),
+            "function run() {\n  start();\n      done();\n}\n",
+        ),
+        (
+            "js, text in a template literal stays as written",
+            "k.js",
+            "function f() {\n  const s = `\n  finish();\n  `;\n  return s;\n}\n",
+            rep("f", "  finish();", "done();"),
+            "function f() {\n  const s = `\ndone();\n  `;\n  return s;\n}\n",
+        ),
+        (
+            "js, a match in the middle of its line is unchanged",
+            "k.js",
+            "function f() {\n  x = 1;\n}\n",
+            rep("f", "x = 1;", "a();\nb();"),
+            "function f() {\n  a();\n  b();\n}\n",
+        ),
+        (
+            "ts",
+            "k.ts",
+            "function run(): void {\n  start();\n  finish();\n}\n",
+            rep("run", "  finish();", "done();"),
+            "function run(): void {\n  start();\n  done();\n}\n",
+        ),
+        (
+            "ruby",
+            "k.rb",
+            rb,
+            rep("run", "  finish", "done"),
+            "def run\n  start\n  done\nend\n",
+        ),
+        (
+            "ruby, a block",
+            "k.rb",
+            rb,
+            rep("run", "  finish", "if x\n  done\nend"),
+            "def run\n  start\n  if x\n    done\n  end\nend\n",
+        ),
+        (
+            "go, tabs",
+            "k.go",
+            go,
+            rep("run", "\tfinish()", "done()"),
+            "package main\n\nfunc run() {\n\tstart()\n\tdone()\n}\n",
+        ),
+        (
+            "go, tabs, a block",
+            "k.go",
+            go,
+            rep("run", "\tfinish()", "if x {\n\tdone()\n}"),
+            "package main\n\nfunc run() {\n\tstart()\n\tif x {\n\t\tdone()\n\t}\n}\n",
+        ),
+        (
+            "c",
+            "k.c",
+            c,
+            rep("run", "    finish();", "if (x) {\n    done();\n}"),
+            "void run(void) {\n    start();\n    if (x) {\n        done();\n    }\n}\n",
+        ),
+        (
+            "cpp",
+            "k.cpp",
+            c,
+            rep("run", "    finish();", "done();"),
+            "void run(void) {\n    start();\n    done();\n}\n",
+        ),
+        (
+            "java, nested 8 spaces",
+            "A.java",
+            java,
+            rep("A.run()", "        finish();", "done();"),
+            "class A {\n    void run() {\n        start();\n        done();\n    }\n}\n",
+        ),
+        # a tab in the new snippet, carried into a file indented with spaces
+        (
+            "py, a tab becomes the 2-space unit of the file",
+            "k.py",
+            "def f(a):\n  if a:\n    a += 1\n  return a\n",
+            rep("f", "    a += 1\n", "if x:\n\ta -= 1"),
+            "def f(a):\n  if a:\n    if x:\n      a -= 1\n  return a\n",
+        ),
+        (
+            "py, a tab becomes the 4-space unit of the file",
+            "k.py",
+            py,
+            rep("run", "    finish()", "if x:\n\tdone()"),
+            "def run():\n    start()\n    if x:\n        done()\n",
+        ),
+        (
+            "py, two tabs",
+            "k.py",
+            py,
+            rep("run", "    finish()", "if x:\n\tif y:\n\t\tdone()\n\tmore()"),
+            "def run():\n    start()\n    if x:\n        if y:\n            done()\n        more()\n",
+        ),
+        (
+            "js, a tab becomes the 2-space unit of the file",
+            "k.js",
+            js,
+            rep("run", "  finish();", "if (x) {\n\tdone();\n}"),
+            "function run() {\n  start();\n  if (x) {\n    done();\n  }\n}\n",
+        ),
+        (
+            "py, a tab inside a string of the new snippet stays",
+            "k.py",
+            py,
+            rep("run", "    finish()", 's = """\n\tabc\n"""\nh(s)'),
+            'def run():\n    start()\n    s = """\n\tabc\n"""\n    h(s)\n',
+        ),
+        (
+            "py, tabs stay tabs in a tab file (unchanged)",
+            "k.py",
+            "def run():\n\tstart()\n\tfinish()\n",
+            rep("run", "\tfinish()", "if x:\n\tdone()"),
+            "def run():\n\tstart()\n\tif x:\n\t\tdone()\n",
+        ),
+        # a line break kept
+        (
+            "js line break (reported)",
+            "k.js",
+            js,
+            rep("run", "finish();\n", "done();"),
+            "function run() {\n  start();\n  done();\n}\n",
+        ),
+        (
+            "js line break, the old snippet indented",
+            "k.js",
+            js,
+            rep("run", "  finish();\n", "done();"),
+            "function run() {\n  start();\n  done();\n}\n",
+        ),
+        (
+            "js line break, several lines",
+            "k.js",
+            js,
+            rep("run", "start();\n  finish();\n", "a();\n  b();"),
+            "function run() {\n  a();\n  b();\n}\n",
+        ),
+        (
+            "js line break, a shifted match",
+            "k.js",
+            "function f() {\n  start();\n  if (a) {\n    b();\n  }\n}\n",
+            rep("f", "if (a) {\n  b();\n}\n", "if (c) {\n  b();\n}"),
+            "function f() {\n  start();\n  if (c) {\n    b();\n  }\n}\n",
+        ),
+        (
+            "js line break, unchanged: new has one too",
+            "k.js",
+            js,
+            rep("run", "finish();\n", "done();\n"),
+            "function run() {\n  start();\n  done();\n}\n",
+        ),
+        (
+            "js line break, unchanged: only the new one has it",
+            "k.js",
+            js,
+            rep("run", "finish();", "done();\n"),
+            "function run() {\n  start();\n  done();\n\n}\n",
+        ),
+        (
+            "js line break, unchanged: deleting",
+            "k.js",
+            js,
+            rep("run", "finish();\n", ""),
+            "function run() {\n  start();\n}\n",
+        ),
+        (
+            "go line break",
+            "k.go",
+            go,
+            rep("run", "finish()\n", "done()"),
+            "package main\n\nfunc run() {\n\tstart()\n\tdone()\n}\n",
+        ),
+        (
+            "c line break",
+            "k.c",
+            c,
+            rep("run", "finish();\n", "done();"),
+            "void run(void) {\n    start();\n    done();\n}\n",
+        ),
+        (
+            "py line break",
+            "k.py",
+            py,
+            rep("run", "finish()\n", "done()"),
+            "def run():\n    start()\n    done()\n",
+        ),
+        (
+            "py line break with the indentation carried",
+            "k.py",
+            py,
+            rep("run", "    finish()\n", "done()"),
+            "def run():\n    start()\n    done()\n",
+        ),
+        # review additions
+        (
+            "py, the whole body as the old snippet",
+            "k.py",
+            py,
+            rep("run", "    start()\n    finish()\n", "pass"),
+            "def run():\n    pass\n",
+        ),
+        (
+            "py, the last line without a final line break",
+            "k.py",
+            "def run():\n    start()\n    finish()",
+            rep("run", "    finish()", "done()"),
+            "def run():\n    start()\n    done()",
+        ),
+        (
+            "py, a comment as the new first line",
+            "k.py",
+            py,
+            rep("run", "    start()", "# first\nx()"),
+            "def run():\n    # first\n    x()\n    finish()\n",
+        ),
+        (
+            "py, text of a docstring is indented like code",
+            "k.py",
+            'def f():\n    """Doc.\n\n    more text\n    """\n    g()\n',
+            rep("f", "    more text", "other text"),
+            'def f():\n    """Doc.\n\n    other text\n    """\n    g()\n',
+        ),
+        (
+            "py, a string in the new snippet keeps its text",
+            "k.py",
+            py,
+            rep("run", "    finish()", 's = """\nabc\n"""\nh(s)'),
+            'def run():\n    start()\n    s = """\nabc\n"""\n    h(s)\n',
+        ),
+        (
+            "py, a line break kept inside a string",
+            "k.py",
+            'def f():\n    s = """\nabc\ndef\n"""\n    return s\n',
+            rep("f", "abc\n", "xyz"),
+            'def f():\n    s = """\nxyz\ndef\n"""\n    return s\n',
+        ),
+        (
+            "js, a bom before the code",
+            "k.js",
+            "\ufeff" + js,
+            rep("run", "  finish();", "done();"),
+            "\ufefffunction run() {\n  start();\n  done();\n}\n",
+        ),
+        (
+            "js, a line break kept with a bom",
+            "k.js",
+            "\ufeff" + js,
+            rep("run", "finish();\n", "done();"),
+            "\ufefffunction run() {\n  start();\n  done();\n}\n",
+        ),
+        (
+            "js, a comment in the old snippet",
+            "k.js",
+            "function f() {\n  // a\n  g();\n}\n",
+            rep("f", "  // a", "// b"),
+            "function f() {\n  // b\n  g();\n}\n",
+        ),
+        (
+            "js, an old snippet less indented than its line is unchanged",
+            "k.js",
+            "function run() {\n    start();\n    finish();\n}\n",
+            rep("run", "  finish();", "done();"),
+            "function run() {\n    start();\n  done();\n}\n",
+        ),
+        (
+            "js, lines joined by a snippet that ends its line keep their break",
+            "k.js",
+            "function f() {\n  foo(\n    a,\n    b\n  );\n}\n",
+            rep("f", "foo(\n    a,\n", "foo(a,"),
+            "function f() {\n  foo(a,\n    b\n  );\n}\n",
+        ),
+        (
+            "ts method",
+            "k.ts",
+            "class A {\n  m(): void {\n    a();\n    b();\n  }\n}\n",
+            rep("A.m", "    b();", "c();"),
+            "class A {\n  m(): void {\n    a();\n    c();\n  }\n}\n",
+        ),
+        (
+            "ruby, a plain heredoc in the new snippet keeps its text",
+            "k.rb",
+            "def f\n  g\nend\n",
+            rep("f", "  g", "s = <<EOS\nabc\nEOS\nh(s)"),
+            "def f\n  s = <<EOS\nabc\nEOS\n  h(s)\nend\n",
+        ),
+        (
+            "ruby, a line break kept",
+            "k.rb",
+            "def f\n  a\n  b\nend\n",
+            rep("f", "b\n", "c"),
+            "def f\n  a\n  c\nend\n",
+        ),
+        (
+            "go, a raw string stays as written",
+            "k.go",
+            "package main\n\nfunc f() string {\n\ts := `\n\tfinish()\n\t`\n\treturn s\n}\n",
+            rep("f", "\tfinish()", "done()"),
+            "package main\n\nfunc f() string {\n\ts := `\ndone()\n\t`\n\treturn s\n}\n",
+        ),
+        (
+            "java, a text block stays as written",
+            "A.java",
+            'class A {\n    String f() {\n        String s = """\n            finish();\n            """;\n        return s;\n    }\n}\n',
+            rep("A.f()", "            finish();", "done();"),
+            'class A {\n    String f() {\n        String s = """\n            done();\n            """;\n        return s;\n    }\n}\n',
+        ),
+    ]
+    for label, name, source, action, expected in cases:
+        _exact(
+            f"snippet indentation ({label})",
+            _edit_result(name, source, action),
+            expected,
+        )
+
+    # CRLF files keep their line breaks.
+    crlf_cases = [
+        (
+            "indentation carried",
+            "k.py",
+            py,
+            rep("run", "    finish()", "if x:\n    done()"),
+            "def run():\r\n    start()\r\n    if x:\r\n        done()\r\n",
+        ),
+        (
+            "indentation carried, CRLF in the snippets",
+            "k.py",
+            py,
+            rep("run", "    start()\r\n    finish()", "a()\r\nb()"),
+            "def run():\r\n    a()\r\n    b()\r\n",
+        ),
+        (
+            "line break kept",
+            "k.js",
+            js,
+            rep("run", "finish();\n", "done();"),
+            "function run() {\r\n  start();\r\n  done();\r\n}\r\n",
+        ),
+        (
+            "both",
+            "k.js",
+            js,
+            rep("run", "  finish();\r\n", "done();"),
+            "function run() {\r\n  start();\r\n  done();\r\n}\r\n",
+        ),
+    ]
+    for label, name, source, action, expected in crlf_cases:
+        _exact(
+            f"snippet indentation, CRLF ({label})",
+            _edit_result(name, source, action, "\r\n"),
+            expected,
+        )
+
+    # A deliberate partial indentation in Python that does not parse is
+    # refused, the file left as it was.
+    _refused(
+        "snippet indentation (py, a partial indentation that does not parse)",
+        _edit_result("k.py", py, rep("run", "    finish()", "  done()")),
+        "syntax error",
+    )
 
 
 def test_body_insertions():
@@ -1088,6 +3981,1139 @@ def test_sibling_placement():
 # ──────────────────────────────────────────────
 # Phase B: Python dict/list literal ops
 # ──────────────────────────────────────────────
+
+
+def test_feedback_yaml_values():
+    print(
+        "\n═══ YAML values of several lines stay under their key; a repeated key is refused ═══"
+    )
+
+    # replace_value and add_key with a value of several lines, or one that
+    # starts a block, write it on the lines below its key, one indentation
+    # unit deeper, keeping the content's relative indentation.
+    ci = "name: ci\njobs:\n  build:\n    name: old\n    runs-on: mac\n"
+    # (label, source, tool, args, expected file text)
+    cases = [
+        (
+            "replace_value a mapping, last child (reported)",
+            ci,
+            "replace_value",
+            ("jobs.build", "name: test\nruns-on: linux"),
+            "name: ci\njobs:\n  build:\n    name: test\n    runs-on: linux\n",
+        ),
+        (
+            "replace_value a mapping, then a sibling key",
+            ci + "  deploy:\n    x: 1\ntail: 1\n",
+            "replace_value",
+            ("jobs.build", "name: test\nruns-on: linux"),
+            "name: ci\njobs:\n  build:\n    name: test\n    runs-on: linux\n  deploy:\n    x: 1\ntail: 1\n",
+        ),
+        (
+            "replace_value nested 3 levels",
+            ci,
+            "replace_value",
+            ("jobs.build", "name: test\nenv:\n  A: 1\n  B:\n    c: 2"),
+            "name: ci\njobs:\n  build:\n    name: test\n    env:\n      A: 1\n      B:\n        c: 2\n",
+        ),
+        (
+            "replace_value with a leading newline",
+            ci,
+            "replace_value",
+            ("jobs.build", "\n\nname: test\nruns-on: linux"),
+            "name: ci\njobs:\n  build:\n    name: test\n    runs-on: linux\n",
+        ),
+        (
+            "replace_value pre-indented content",
+            ci,
+            "replace_value",
+            ("jobs.build", "        name: test\n        runs-on: linux"),
+            "name: ci\njobs:\n  build:\n    name: test\n    runs-on: linux\n",
+        ),
+        (
+            "replace_value a block scalar",
+            ci,
+            "replace_value",
+            ("jobs.build", "|\n  a\n  b"),
+            "name: ci\njobs:\n  build: |\n    a\n    b\n",
+        ),
+        (
+            "replace_value an anchor header",
+            ci,
+            "replace_value",
+            ("jobs.build", "&base\nname: test\nx: 1"),
+            "name: ci\njobs:\n  build: &base\n    name: test\n    x: 1\n",
+        ),
+        (
+            "replace_value keeps a trailing comment",
+            "a:\n  b:\n    name: old # keep\nz: 1\n",
+            "replace_value",
+            ("a.b", "name: test\nruns-on: linux"),
+            "a:\n  b: # keep\n    name: test\n    runs-on: linux\nz: 1\n",
+        ),
+        (
+            "replace_value keeps the comment after a scalar",
+            "a: old # keep\nz: 1\n",
+            "replace_value",
+            ("a", "x: 1\ny: 2"),
+            "a: # keep\n  x: 1\n  y: 2\nz: 1\n",
+        ),
+        (
+            "replace_value in a file indented by 4",
+            "a:\n    b:\n        c: 1\n",
+            "replace_value",
+            ("a.b", "x: 1\ny: 2"),
+            "a:\n    b:\n        x: 1\n        y: 2\n",
+        ),
+        (
+            "replace_value an indentless sequence by a mapping (reported)",
+            "a:\n  b:\n  - x\n  - y\n  c: 1\n",
+            "replace_value",
+            ("a.b", "k: 1\nm: 2"),
+            "a:\n  b:\n    k: 1\n    m: 2\n  c: 1\n",
+        ),
+        (
+            "replace_value a sequence by a sequence (unchanged)",
+            "a:\n  b:\n  - x\n  - y\n  c: 1\n",
+            "replace_value",
+            ("a.b", "- p\n- q"),
+            "a:\n  b:\n  - p\n  - q\n  c: 1\n",
+        ),
+        (
+            "replace_value an indented sequence by a sequence",
+            "a:\n  b:\n    - x\n  c: 1\n",
+            "replace_value",
+            ("a.b", "- p\n- q"),
+            "a:\n  b:\n    - p\n    - q\n  c: 1\n",
+        ),
+        (
+            "replace_value a sequence by a scalar",
+            "a:\n  b:\n  - x\n  c: 1\n",
+            "replace_value",
+            ("a.b", "foo"),
+            "a:\n  b: foo\n  c: 1\n",
+        ),
+        (
+            "replace_value a scalar by a sequence",
+            "a: 1\nz: 1\n",
+            "replace_value",
+            ("a", "- p\n- q"),
+            "a:\n  - p\n  - q\nz: 1\n",
+        ),
+        (
+            "replace_value a flow value (unchanged)",
+            "a: 1\nz: 1\n",
+            "replace_value",
+            ("a", "{x: 1, y: [1, 2]}"),
+            "a: {x: 1, y: [1, 2]}\nz: 1\n",
+        ),
+        (
+            "replace_value a flow sequence (unchanged)",
+            "a:\n  x: 1\nz: 1\n",
+            "replace_value",
+            ("a", "[1, 2]"),
+            "a:\n  [1, 2]\nz: 1\n",
+        ),
+        (
+            "replace_value a scalar (unchanged)",
+            "a: old # c\nz: 1\n",
+            "replace_value",
+            ("a", "new"),
+            "a: new # c\nz: 1\n",
+        ),
+        (
+            "add_key several lines under a mapping",
+            "jobs:\n  build:\n    x: 1\n  other: 2\nz: 1\n",
+            "add_key",
+            ("jobs", "deploy", "\nname: dep\nruns-on: linux"),
+            "jobs:\n  build:\n    x: 1\n  other: 2\n  deploy:\n    name: dep\n    runs-on: linux\nz: 1\n",
+        ),
+        (
+            "add_key several lines after a block value",
+            "jobs:\n  build:\n    x: 1\nz: 1\n",
+            "add_key",
+            ("jobs", "deploy", "name: dep\nruns-on: linux"),
+            "jobs:\n  build:\n    x: 1\n  deploy:\n    name: dep\n    runs-on: linux\nz: 1\n",
+        ),
+        (
+            "add_key several lines at the root",
+            "a: 1\n",
+            "add_key",
+            ("", "deploy", "name: dep\nruns-on: linux"),
+            "a: 1\ndeploy:\n  name: dep\n  runs-on: linux\n",
+        ),
+        (
+            "add_key several lines in an empty file",
+            "# nothing\n",
+            "add_key",
+            ("", "deploy", "name: dep\nruns-on: linux"),
+            "# nothing\ndeploy:\n  name: dep\n  runs-on: linux\n",
+        ),
+        (
+            "add_key several lines under a key with no value",
+            "parent:\nz: 1\n",
+            "add_key",
+            ("parent", "k", "a: 1\nb: 2"),
+            "parent:\n  k:\n    a: 1\n    b: 2\nz: 1\n",
+        ),
+        (
+            "add_key a block scalar",
+            "a: 1\n",
+            "add_key",
+            ("", "s", "|\n  hello\n  there"),
+            "a: 1\ns: |\n  hello\n  there\n",
+        ),
+        (
+            "add_key pre-indented content",
+            "a: 1\n",
+            "add_key",
+            ("", "k", "    x: 1\n    y:\n      z: 2"),
+            "a: 1\nk:\n  x: 1\n  y:\n    z: 2\n",
+        ),
+        (
+            "add_key in a file indented by 4",
+            "a:\n    b: 1\n",
+            "add_key",
+            ("a", "k", "x: 1\ny: 2"),
+            "a:\n    b: 1\n    k:\n        x: 1\n        y: 2\n",
+        ),
+        (
+            "add_key a mapping on one line",
+            "a: 1\n",
+            "add_key",
+            ("", "k", "x: 1"),
+            "a: 1\nk:\n  x: 1\n",
+        ),
+        (
+            "add_key a flow value (unchanged)",
+            "a: 1\n",
+            "add_key",
+            ("", "k", "{x: 1}"),
+            "a: 1\nk: {x: 1}\n",
+        ),
+        (
+            "add_key a scalar (unchanged)",
+            "a: 1\n",
+            "add_key",
+            ("", "k", "plain"),
+            "a: 1\nk: plain\n",
+        ),
+        (
+            "add_key a scalar after a newline",
+            "a: 1\n",
+            "add_key",
+            ("", "k", "\nplain"),
+            "a: 1\nk: plain\n",
+        ),
+        (
+            "add_key into a flow mapping (unchanged)",
+            "a: {x: 1}\n",
+            "add_key",
+            ("a", "k", "2"),
+            "a: {x: 1, k: 2}\n",
+        ),
+        (
+            "append_to_array an item",
+            "a:\n  - x\n",
+            "append_to_array",
+            ("a", "y"),
+            "a:\n  - x\n  - y\n",
+        ),
+        (
+            "append_to_array a mapping item",
+            "a:\n  - x: 1\n",
+            "append_to_array",
+            ("a", "y: 1\nz: 2"),
+            "a:\n  - x: 1\n  - y: 1\n    z: 2\n",
+        ),
+    ]
+    for label, source, tool, args, expected in cases:
+        _exact(
+            f"yaml {label}",
+            _edit_result(
+                "test_fyv.yaml", source, lambda a, t=tool, ar=args: getattr(a, t)(*ar)
+            ),
+            expected,
+        )
+
+    # CRLF line endings stay.
+    _exact(
+        "yaml replace_value several lines keeps CRLF",
+        _edit_result(
+            "test_fyv.yaml",
+            ci,
+            lambda a: a.replace_value("jobs.build", "name: test\nruns-on: linux"),
+            "\r\n",
+        ),
+        "name: ci\r\njobs:\r\n  build:\r\n    name: test\r\n    runs-on: linux\r\n",
+    )
+    _exact(
+        "yaml add_key several lines keeps CRLF",
+        _edit_result(
+            "test_fyv.yaml",
+            "a: 1\n",
+            lambda a: a.add_key("", "k", "x: 1\ny: 2"),
+            "\r\n",
+        ),
+        "a: 1\r\nk:\r\n  x: 1\r\n  y: 2\r\n",
+    )
+
+    # A value that starts with '- ' is refused by append_to_array: the tool
+    # writes the '- ' itself.
+    _refused(
+        "yaml append_to_array '- item'",
+        _edit_result(
+            "test_fyv.yaml", "a:\n  - x\n", lambda a: a.append_to_array("a", "- k: 1")
+        ),
+        "pass the item without its leading '- '",
+    )
+    _refused(
+        "yaml append_to_array '- item' over several lines",
+        _edit_result(
+            "test_fyv.yaml",
+            "a:\n  - x\n",
+            lambda a: a.append_to_array("a", "- k: 1\n  m: 2"),
+        ),
+        "was not modified",
+    )
+    _exact(
+        "yaml append_to_array a value that only starts with a dash",
+        _edit_result(
+            "test_fyv.yaml", "a:\n  - x\n", lambda a: a.append_to_array("a", "-1")
+        ),
+        "a:\n  - x\n  - -1\n",
+    )
+
+    # An edit that repeats a key in a mapping is refused, in block and flow
+    # mappings at any depth; the file stays as it was.
+    base = "a: 1\nb:\n  n: 1\nc: 2\n"
+    _refused(
+        "yaml add_key a block that repeats a key",
+        _edit_result(
+            "test_fyv.yaml", base, lambda a: a.add_key("", "k", "name: 2\nname: 3")
+        ),
+        "the result would repeat the key 'name' in k (line 7)",
+    )
+    _refused(
+        "yaml add_key of a key the mapping has",
+        _edit_result(
+            "test_fyv.yaml", base, lambda a: a.add_key("b", "n", "x: 1\ny: 2")
+        ),
+        "already exists",
+    )
+    _refused(
+        "yaml replace_value a mapping that repeats a key",
+        _edit_result(
+            "test_fyv.yaml", base, lambda a: a.replace_value("b", "x: 1\ny: 2\nx: 3")
+        ),
+        "the result would repeat the key 'x' in b (line 5)",
+    )
+    _refused(
+        "yaml replace_value a mapping that repeats a quoted key",
+        _edit_result(
+            "test_fyv.yaml", base, lambda a: a.replace_value("b", "'k': 1\n\"k\": 2")
+        ),
+        "the result would repeat the key 'k' in b",
+    )
+    _refused(
+        "yaml replace_value a mapping that repeats a plain and a quoted key",
+        _edit_result(
+            "test_fyv.yaml", base, lambda a: a.replace_value("b", "k: 1\n'k': 2")
+        ),
+        "the result would repeat the key 'k' in b",
+    )
+    _refused(
+        "yaml replace_value a flow mapping that repeats a key",
+        _edit_result(
+            "test_fyv.yaml", base, lambda a: a.replace_value("b", "{p: 1, q: 2, p: 3}")
+        ),
+        "the result would repeat the key 'p' in b",
+    )
+    _refused(
+        "yaml replace_value a repeat at the top level",
+        _edit_result(
+            "test_fyv.yaml", "{a: 1, b: 2}\n", lambda a: a.replace_value("b", "2, a: 3")
+        ),
+        "the result would repeat the key 'a' in the top level (line 1)",
+    )
+    _refused(
+        "yaml replace_value a repeat inside a sequence item",
+        _edit_result(
+            "test_fyv.yaml",
+            "x:\n  - a: 1\n",
+            lambda a: a.replace_value("x", "- p: 1\n  p: 2"),
+        ),
+        "the result would repeat the key 'p' in x[]",
+    )
+    _refused(
+        "yaml refusal names the file",
+        _edit_result(
+            "test_fyv.yaml", base, lambda a: a.replace_value("b", "x: 1\nx: 2")
+        ),
+        "test_fyv.yaml was not modified.",
+    )
+    # Keys that differ are not a repeat, and neither is the same key in two mappings.
+    _exact(
+        "yaml the same key in two mappings is no repeat",
+        _edit_result(
+            "test_fyv.yaml",
+            "a:\n  n: 1\nb: 1\n",
+            lambda a: a.replace_value("b", "n: 2\nm: 3"),
+        ),
+        "a:\n  n: 1\nb:\n  n: 2\n  m: 3\n",
+    )
+    # A file that already repeats a key can still be edited, unless the edit repeats another.
+    dup = "a: 1\nb:\n  n: 1\n  n: 2\nc: 2\n"
+    _exact(
+        "yaml a file with a repeated key stays editable (add_key)",
+        _edit_result("test_fyv.yaml", dup, lambda a: a.add_key("", "k", "x: 1\ny: 2")),
+        dup + "k:\n  x: 1\n  y: 2\n",
+    )
+    _exact(
+        "yaml a file with a repeated key stays editable (replace_value)",
+        _edit_result("test_fyv.yaml", dup, lambda a: a.replace_value("c", "3")),
+        "a: 1\nb:\n  n: 1\n  n: 2\nc: 3\n",
+    )
+    _exact(
+        "yaml a file with a repeated key stays editable (delete_key)",
+        _edit_result("test_fyv.yaml", dup, lambda a: a.delete_key("c")),
+        "a: 1\nb:\n  n: 1\n  n: 2\n",
+    )
+    _refused(
+        "yaml a file with a repeated key: another repeat is refused",
+        _edit_result(
+            "test_fyv.yaml", dup, lambda a: a.replace_value("c", "x: 1\nx: 2")
+        ),
+        "the result would repeat the key 'x' in c",
+    )
+
+    # Review round: the key's own comment stays alone, comment lines between
+    # a key and its old value never become a block scalar's text, a trailing
+    # line break adds no blank line, anchored keys count in the repeat check,
+    # and a leading line break cannot hide a nested sequence.
+    review = [
+        (
+            "replace_value keeps the key's own comment, not a second one",
+            "a: # key c\n  b: 1 # c\nz: 1\n",
+            "replace_value",
+            ("a", "k: 1\nm: 2"),
+            "a: # key c\n  k: 1\n  m: 2\nz: 1\n",
+        ),
+        (
+            "replace_value a block scalar keeps the key's own comment",
+            "a: # key c\n  b: 1 # c\nz: 1\n",
+            "replace_value",
+            ("a", "|\n  hi"),
+            "a: | # key c\n  hi\nz: 1\n",
+        ),
+        (
+            "replace_value comment lines before a block scalar go above the key",
+            "a:\n  # note\n  - x\nz: 1\n",
+            "replace_value",
+            ("a", "|\n  txt"),
+            "# note\na: |\n  txt\nz: 1\n",
+        ),
+        (
+            "replace_value comment lines before a scalar go above the key",
+            "a:\n  b:\n    # note\n    - x\n  z: 1\n",
+            "replace_value",
+            ("a.b", "foo"),
+            "a:\n  # note\n  b: foo\n  z: 1\n",
+        ),
+        (
+            "replace_value comment lines before a mapping stay",
+            "a:\n  # note\n  - x\nz: 1\n",
+            "replace_value",
+            ("a", "k: 1\nm: 2"),
+            "a:\n  # note\n  k: 1\n  m: 2\nz: 1\n",
+        ),
+        (
+            "replace_value a sequence by a line with a line break",
+            "a:\n  - 1\nz: 1\n",
+            "replace_value",
+            ("a", "x\n"),
+            "a: x\nz: 1\n",
+        ),
+        (
+            "append_to_array a mapping after a line break",
+            "a:\n  - 1\nz: 1\n",
+            "append_to_array",
+            ("a", "\n\nx: 1\ny: 2"),
+            "a:\n  - 1\n  - x: 1\n    y: 2\nz: 1\n",
+        ),
+    ]
+    for label, source, tool, args, expected in review:
+        _exact(
+            f"yaml {label}",
+            _edit_result(
+                "test_fyv.yaml", source, lambda a, t=tool, ar=args: getattr(a, t)(*ar)
+            ),
+            expected,
+        )
+    _refused(
+        "yaml append_to_array '- item' after a line break",
+        _edit_result(
+            "test_fyv.yaml", "a:\n  - 1\n", lambda a: a.append_to_array("a", "\n- x")
+        ),
+        "pass the item without its leading '- '",
+    )
+    _refused(
+        "yaml add_key repeats an anchored key",
+        _edit_result(
+            "test_fyv.yaml", "&x a: 1\nb: 2\n", lambda a: a.add_key("", "a", "3")
+        ),
+        "the result would repeat the key 'a' in the top level",
+    )
+    _refused(
+        "yaml replace_value repeats a tagged key",
+        _edit_result(
+            "test_fyv.yaml",
+            "a: 1\nb: 2\n",
+            lambda a: a.replace_value("b", "{a: 1, !!str a: 2}"),
+        ),
+        "the result would repeat the key 'a' in b",
+    )
+
+    # Follow-up round: a block scalar keeps its line break at the end of a
+    # file without one, `|+` keeps its blank lines wherever it lands, an
+    # anchor and tag stay on a replaced value, the comment and blank lines
+    # after a replaced block stay, a scalar's trailing line breaks move
+    # nothing, and keys compare by what they stand for.
+    shaped = "x: &x\n  - 1\n  - 2\nref: *x\n"
+    followup = [
+        (
+            "replace_value a block scalar last in a file without a final newline",
+            "a: 1\nb: 2",
+            "replace_value",
+            ("b", "|\n  text\n  more\n"),
+            "a: 1\nb: |\n  text\n  more\n",
+        ),
+        (
+            "replace_value a block scalar without a line break, last in a file without one",
+            "a: 1\nb: 2",
+            "replace_value",
+            ("b", "|\n  text\n  more"),
+            "a: 1\nb: |\n  text\n  more\n",
+        ),
+        (
+            "replace_value a folded stripped scalar, last in a file without a final newline",
+            "a: 1\nb: 2",
+            "replace_value",
+            ("b", ">-\n  text\n  more"),
+            "a: 1\nb: >-\n  text\n  more\n",
+        ),
+        (
+            "add_key a block scalar last in a file without a final newline",
+            "a: 1\nb: 2",
+            "add_key",
+            ("", "c", "|\n  text\n  more\n"),
+            "a: 1\nb: 2\nc: |\n  text\n  more\n",
+        ),
+        (
+            "add_key a mapping ending in a block scalar, in a file without a final newline",
+            "a: 1\nb: 2",
+            "add_key",
+            ("", "c", "x: 1\ny: |\n  k"),
+            "a: 1\nb: 2\nc:\n  x: 1\n  y: |\n    k\n",
+        ),
+        (
+            "replace_value a scalar last in a file without a final newline stays without",
+            "a: 1\nb: 2",
+            "replace_value",
+            ("b", "plain"),
+            "a: 1\nb: plain",
+        ),
+        (
+            "add_key a keep scalar at the end",
+            "s:\n  a: 1\nt: 2\n",
+            "add_key",
+            ("", "c", "|+\n  keep\n\n"),
+            "s:\n  a: 1\nt: 2\nc: |+\n  keep\n\n",
+        ),
+        (
+            "add_key a keep scalar nested",
+            "s:\n  a: 1\nt: 2\n",
+            "add_key",
+            ("s", "c", "|+\n  keep\n\n"),
+            "s:\n  a: 1\n  c: |+\n    keep\n\nt: 2\n",
+        ),
+        (
+            "add_key a keep scalar at the end of a file without a final newline",
+            "s:\n  a: 1\nt: 2",
+            "add_key",
+            ("", "c", "|+\n  keep\n\n"),
+            "s:\n  a: 1\nt: 2\nc: |+\n  keep\n\n",
+        ),
+        (
+            "add_key a keep scalar with two blank lines",
+            "a: 1\n",
+            "add_key",
+            ("", "c", "|+\n  k\n\n\n"),
+            "a: 1\nc: |+\n  k\n\n\n",
+        ),
+        (
+            "add_key a keep scalar before the blank lines that end the file",
+            "a: 1\nb: 2\n\n\n",
+            "add_key",
+            ("", "c", "|+\n  k\n\n"),
+            "a: 1\nb: 2\nc: |+\n  k\n\n",
+        ),
+        (
+            "replace_value a keep scalar at the end",
+            "a: 1\nb: 2\n",
+            "replace_value",
+            ("b", "|+\n  keep\n\n"),
+            "a: 1\nb: |+\n  keep\n\n",
+        ),
+        (
+            "replace_value a keep scalar before a key",
+            "a: 1\nb: 2\nc: 3\n",
+            "replace_value",
+            ("b", "|+\n  keep\n\n"),
+            "a: 1\nb: |+\n  keep\n\nc: 3\n",
+        ),
+        (
+            "replace_value a keep scalar at the end of a file without a final newline",
+            "a: 1\nb: 2",
+            "replace_value",
+            ("b", "|+\n  keep\n\n"),
+            "a: 1\nb: |+\n  keep\n\n",
+        ),
+        (
+            "replace_value an anchored sequence by a scalar",
+            shaped,
+            "replace_value",
+            ("x", "foo"),
+            "x: &x foo\nref: *x\n",
+        ),
+        (
+            "replace_value an anchored sequence by a mapping",
+            shaped,
+            "replace_value",
+            ("x", "a: 1\nb: 2"),
+            "x: &x\n  a: 1\n  b: 2\nref: *x\n",
+        ),
+        (
+            "replace_value an anchored sequence by a sequence",
+            shaped,
+            "replace_value",
+            ("x", "- 5"),
+            "x: &x\n  - 5\nref: *x\n",
+        ),
+        (
+            "replace_value an anchored mapping by a mapping",
+            "m: &m\n  a: 1\nr: *m\n",
+            "replace_value",
+            ("m", "x: 1\ny: 2"),
+            "m: &m\n  x: 1\n  y: 2\nr: *m\n",
+        ),
+        (
+            "replace_value an anchored mapping by a scalar",
+            "m: &m\n  a: 1\nr: *m\n",
+            "replace_value",
+            ("m", "foo"),
+            "m: &m foo\nr: *m\n",
+        ),
+        (
+            "replace_value an anchored scalar by a scalar",
+            "m: &m x\nr: *m\n",
+            "replace_value",
+            ("m", "foo"),
+            "m: &m foo\nr: *m\n",
+        ),
+        (
+            "replace_value an anchored scalar by a mapping",
+            "m: &m x\nr: *m\n",
+            "replace_value",
+            ("m", "a: 1\nb: 2"),
+            "m: &m\n  a: 1\n  b: 2\nr: *m\n",
+        ),
+        (
+            "replace_value an anchored scalar by a block scalar",
+            "m: &m\n  - 1\nr: *m\n",
+            "replace_value",
+            ("m", "|\n  hi\n  there"),
+            "m: &m |\n  hi\n  there\nr: *m\n",
+        ),
+        (
+            "replace_value a nested anchored sequence by a mapping",
+            "j:\n  a: &x\n    - b\nz: 1\nw: *x\n",
+            "replace_value",
+            ("j.a", "k: 1\nm: 2"),
+            "j:\n  a: &x\n    k: 1\n    m: 2\nz: 1\nw: *x\n",
+        ),
+        (
+            "replace_value a tagged mapping",
+            "a: !!map\n  k: 1\nz: 1\n",
+            "replace_value",
+            ("a", "x: 1\ny: 2"),
+            "a: !!map\n  x: 1\n  y: 2\nz: 1\n",
+        ),
+        (
+            "replace_value a tagged scalar",
+            "a: !!str 1\nz: 1\n",
+            "replace_value",
+            ("a", "foo"),
+            "a: !!str foo\nz: 1\n",
+        ),
+        (
+            "replace_value an anchor and a tag together",
+            "m: &m !!map\n  a: 1\nr: *m\n",
+            "replace_value",
+            ("m", "b: 2\nc: 3"),
+            "m: &m !!map\n  b: 2\n  c: 3\nr: *m\n",
+        ),
+        (
+            "replace_value with the content's own anchor",
+            "m: &m\n  a: 1\nr: 1\n",
+            "replace_value",
+            ("m", "&n\nb: 2\nc: 3"),
+            "m: &n\n  b: 2\n  c: 3\nr: 1\n",
+        ),
+        (
+            "replace_value with the content's own anchor on a scalar",
+            "m: &m\n  a: 1\nr: 1\n",
+            "replace_value",
+            ("m", "&n foo"),
+            "m: &n foo\nr: 1\n",
+        ),
+        (
+            "replace_value an anchored scalar keeps its comment",
+            "a: &x foo # c\nz: 1\n",
+            "replace_value",
+            ("a", "bar"),
+            "a: &x bar # c\nz: 1\n",
+        ),
+        (
+            "replace_value an anchored value keeps the key's comment",
+            "a: &x # c\n  - 1\n  - 2\nb: *x\n",
+            "replace_value",
+            ("a", "k: 1\nm: 2"),
+            "a: &x # c\n  k: 1\n  m: 2\nb: *x\n",
+        ),
+        (
+            "replace_value a mapping keeps the blank and comment lines after it",
+            "t:\n  k: 1\n  j: 2\n\n\n# bottom\nz: 1\n",
+            "replace_value",
+            ("t", "p: 1\nq: 2"),
+            "t:\n  p: 1\n  q: 2\n\n\n# bottom\nz: 1\n",
+        ),
+        (
+            "replace_value a nested mapping keeps an indented comment after it",
+            "a:\n  t:\n    k: 1\n  # after\nz: 1\n",
+            "replace_value",
+            ("a.t", "p: 1\nq: 2"),
+            "a:\n  t:\n    p: 1\n    q: 2\n  # after\nz: 1\n",
+        ),
+        (
+            "replace_value a mapping at the end keeps the comment after it",
+            "a:\n  t:\n    k: 1\n\n# end\n",
+            "replace_value",
+            ("a.t", "p: 1\nq: 2"),
+            "a:\n  t:\n    p: 1\n    q: 2\n\n# end\n",
+        ),
+        (
+            "replace_value a mapping drops the comments inside it",
+            "t:\n  k: 1\n  # inner\n  j: 2\n# bottom\nz: 1\n",
+            "replace_value",
+            ("t", "p: 1\nq: 2"),
+            "t:\n  p: 1\n  q: 2\n# bottom\nz: 1\n",
+        ),
+        (
+            "replace_value a mapping keeps its last line's comment",
+            "t:\n  k: 1 # c\n\n# bottom\nz: 1\n",
+            "replace_value",
+            ("t", "p: 1\nq: 2"),
+            "t: # c\n  p: 1\n  q: 2\n\n# bottom\nz: 1\n",
+        ),
+        (
+            "replace_value a sequence by a scalar keeps the comment after it",
+            "t:\n  - 1\n  - 2\n# bottom\nz: 1\n",
+            "replace_value",
+            ("t", "x"),
+            "t: x\n# bottom\nz: 1\n",
+        ),
+        (
+            "replace_value a sequence by a sequence keeps the comment after it",
+            "t:\n  - 1\n  - 2\n# bottom\nz: 1\n",
+            "replace_value",
+            ("t", "- 3"),
+            "t:\n  - 3\n# bottom\nz: 1\n",
+        ),
+        (
+            "replace_value a sequence by a sequence keeps the blank and comment lines after it",
+            "t:\n  - 1\n\n  # c\n\n  - 2\n\n# bottom\nz: 1\n",
+            "replace_value",
+            ("t", "- 3\n- 4"),
+            "t:\n  - 3\n  - 4\n\n# bottom\nz: 1\n",
+        ),
+        (
+            "replace_value a mapping by a plain line keeps the comment after it",
+            "t:\n  k: 1\n\n# bottom\nz: 1\n",
+            "replace_value",
+            ("t", "p"),
+            "t:\n  p\n\n# bottom\nz: 1\n",
+        ),
+        (
+            "replace_value a scalar with trailing blank lines",
+            "a: 1\nz: 1\n",
+            "replace_value",
+            ("a", "x\n\n"),
+            "a: x\nz: 1\n",
+        ),
+        (
+            "replace_value a scalar over a sequence with trailing blank lines",
+            "a:\n  - 1\nz: 1\n",
+            "replace_value",
+            ("a", "x\n\n"),
+            "a: x\nz: 1\n",
+        ),
+        (
+            "replace_value a scalar with a leading and trailing blank lines",
+            "a: 1\nz: 1\n",
+            "replace_value",
+            ("a", "\n\nx\n\n"),
+            "a: x\nz: 1\n",
+        ),
+        (
+            "replace_value a mapping with trailing blank lines",
+            "a: 1\nz: 1\n",
+            "replace_value",
+            ("a", "k: 1\nm: 2\n\n"),
+            "a:\n  k: 1\n  m: 2\nz: 1\n",
+        ),
+        (
+            "replace_value a keep scalar keeps its blank line",
+            "a: 1\nz: 1\n",
+            "replace_value",
+            ("a", "|+\n  x\n\n"),
+            "a: |+\n  x\n\nz: 1\n",
+        ),
+        (
+            "add_key a scalar with trailing blank lines",
+            "a: 1\n",
+            "add_key",
+            ("", "k", "x\n\n"),
+            "a: 1\nk: x\n",
+        ),
+        (
+            "replace_value a mapping with the same key spelled apart",
+            "m:\n  z: 1\n",
+            "replace_value",
+            ("m", '1: x\n"1": y'),
+            'm:\n  1: x\n  "1": y\n',
+        ),
+        (
+            'replace_value a mapping with true and "true"',
+            "m:\n  z: 1\n",
+            "replace_value",
+            ("m", 'true: x\n"true": y'),
+            'm:\n  true: x\n  "true": y\n',
+        ),
+        (
+            "replace_value a flow mapping with 1 and '1'",
+            "a: {x: 1, y: 2}\nb: 1\n",
+            "replace_value",
+            ("a", "{1: 1, '1': 2}"),
+            "a: {1: 1, '1': 2}\nb: 1\n",
+        ),
+        (
+            "replace_value a mapping with 1 and 1.0",
+            "a: 1\n",
+            "replace_value",
+            ("a", "1: 1\n1.0: 2"),
+            "a:\n  1: 1\n  1.0: 2\n",
+        ),
+        (
+            "replace_value a mapping with yes and Yes (YAML 1.1 only)",
+            "a: 1\n",
+            "replace_value",
+            ("a", "yes: 1\nYes: 2"),
+            "a:\n  yes: 1\n  Yes: 2\n",
+        ),
+        (
+            "replace_value a mapping with tRue and true",
+            "a: 1\n",
+            "replace_value",
+            ("a", "tRue: 1\ntrue: 2"),
+            "a:\n  tRue: 1\n  true: 2\n",
+        ),
+        (
+            "replace_value a mapping with a tag that makes 1 another key",
+            "a: 1\n",
+            "replace_value",
+            ("a", "1: 1\n!!float 1: 2"),
+            "a:\n  1: 1\n  !!float 1: 2\n",
+        ),
+        # The final newline is added only where the edit ends the file.
+        (
+            "replace_value away from a block scalar that ends a file without a final newline",
+            "a: 1\nb: |\n  x",
+            "replace_value",
+            ("a", "k: 1\nj: 2"),
+            "a:\n  k: 1\n  j: 2\nb: |\n  x",
+        ),
+        (
+            "replace_value of a plain value away from a last block scalar without a final newline",
+            "a: 1\nb: |\n  x",
+            "replace_value",
+            ("a", "2"),
+            "a: 2\nb: |\n  x",
+        ),
+        (
+            "replace_value a sequence by one ending in a block scalar, last in a file without a final newline",
+            "a:\n  - 1\n  - 2",
+            "replace_value",
+            ("a", "- |\n  x\n"),
+            "a:\n  - |\n    x\n",
+        ),
+        (
+            "replace_value a sequence by one ending in a keep scalar at the end",
+            "a:\n  - 1\n  - 2\n",
+            "replace_value",
+            ("a", "- |+\n  x\n\n"),
+            "a:\n  - |+\n    x\n\n",
+        ),
+        (
+            "replace_value a sequence by one ending in a keep scalar before a key",
+            "a:\n  - 1\n  - 2\nb: 1\n",
+            "replace_value",
+            ("a", "- |+\n  x\n\n"),
+            "a:\n  - |+\n    x\n\nb: 1\n",
+        ),
+        # A block scalar's header comment is no entry after its text.
+        (
+            "replace_value a block scalar with a header comment by a scalar",
+            "a: | # hdr\n  old\nz: 1\n",
+            "replace_value",
+            ("a", "foo"),
+            "a: foo\nz: 1\n",
+        ),
+        (
+            "replace_value a block scalar with a header comment by a mapping",
+            "a: | # hdr\n  old\nz: 1\n",
+            "replace_value",
+            ("a", "k: 1\nj: 2"),
+            "a:\n  k: 1\n  j: 2\nz: 1\n",
+        ),
+        (
+            "replace_value an anchored block scalar with a header comment",
+            "a: &x | # hdr\n  old\nz: 1\n",
+            "replace_value",
+            ("a", "foo\nbar"),
+            "a: &x\n  foo\n  bar\nz: 1\n",
+        ),
+        # A tag of a core schema type stays only before a value of its kind.
+        (
+            "replace_value a !!map by a scalar",
+            "a: &x !!map\n  b: 1\nz: *x\n",
+            "replace_value",
+            ("a", "foo"),
+            "a: &x foo\nz: *x\n",
+        ),
+        (
+            "replace_value a !!map by a sequence",
+            "a: !!map\n  b: 1\nz: 1\n",
+            "replace_value",
+            ("a", "- 1\n- 2"),
+            "a:\n  - 1\n  - 2\nz: 1\n",
+        ),
+        (
+            "replace_value a !!seq by a flow sequence",
+            "a: !!seq\n  - 1\nz: 1\n",
+            "replace_value",
+            ("a", "[2]"),
+            "a: !!seq [2]\nz: 1\n",
+        ),
+        (
+            "replace_value a !!seq by a flow mapping",
+            "a: !!seq\n  - 1\nz: 1\n",
+            "replace_value",
+            ("a", "{b: 2}"),
+            "a: {b: 2}\nz: 1\n",
+        ),
+        (
+            "replace_value a !!str by a mapping",
+            "a: !!str 5\nz: 1\n",
+            "replace_value",
+            ("a", "k: 1\nj: 2"),
+            "a:\n  k: 1\n  j: 2\nz: 1\n",
+        ),
+        (
+            "replace_value a verbatim core tag by a sequence",
+            "a: !<tag:yaml.org,2002:str> 5\nz: 1\n",
+            "replace_value",
+            ("a", "- 1"),
+            "a:\n  - 1\nz: 1\n",
+        ),
+        (
+            "replace_value a local tag stays",
+            "a: !t 1\nz: 1\n",
+            "replace_value",
+            ("a", "- 1\n- 2"),
+            "a: !t\n  - 1\n  - 2\nz: 1\n",
+        ),
+        (
+            "replace_value a !!map with an anchor keeps the anchor when its tag goes",
+            "a: !!map &x\n  b: 1\nz: *x\n",
+            "replace_value",
+            ("a", "[1]"),
+            "a: &x [1]\nz: *x\n",
+        ),
+        # The comment after the anchor stays, whatever the new value is.
+        (
+            "replace_value an anchored value keeps the key's comment before a scalar",
+            "a: &x # c\n  - 1\nz: 1\n",
+            "replace_value",
+            ("a", "foo"),
+            "a: &x foo # c\nz: 1\n",
+        ),
+        (
+            "replace_value an anchored value keeps the key's comment before a flow sequence",
+            "a: &x # c\n  k: 1\nz: 1\n",
+            "replace_value",
+            ("a", "[1]"),
+            "a: &x [1] # c\nz: 1\n",
+        ),
+        (
+            "replace_value an anchored value keeps the key's comment before a block scalar",
+            "a: &x # c\n  - 1\nz: 1\n",
+            "replace_value",
+            ("a", "|\n  hi"),
+            "a: &x | # c\n  hi\nz: 1\n",
+        ),
+    ]
+    for label, source, tool, args, expected in followup:
+        _exact(
+            f"yaml {label}",
+            _edit_result(
+                "test_fyv.yaml", source, lambda a, t=tool, ar=args: getattr(a, t)(*ar)
+            ),
+            expected,
+        )
+    # CRLF and a block scalar last in a file without a final newline.
+    _exact(
+        "yaml a block scalar last in a CRLF file without a final newline keeps CRLF",
+        _edit_result(
+            "test_fyv.yaml",
+            "a: 1\nb: 2",
+            lambda a: a.replace_value("b", "|\r\n  t\r\n"),
+            "\r\n",
+        ),
+        "a: 1\r\nb: |\r\n  t\r\n",
+    )
+
+    # Keys that the core schema reads as one are a repeat, in any spelling.
+    repeats = [
+        (
+            "1 and 01",
+            "1: x\n01: y",
+            "the result would repeat the key '01' in m (line 3)",
+        ),
+        (
+            "true and True",
+            "true: x\nTrue: y",
+            "the result would repeat the key 'True' in m (line 3)",
+        ),
+        (
+            "null and ~",
+            "null: x\n~: y",
+            "the result would repeat the key '~' in m (line 3)",
+        ),
+        (
+            "1 and 0x1",
+            "1: x\n0x1: y",
+            "the result would repeat the key '0x1' in m (line 3)",
+        ),
+        (
+            "8 and 0o10",
+            "8: x\n0o10: y",
+            "the result would repeat the key '0o10' in m (line 3)",
+        ),
+        (
+            "10 and 010",
+            "10: x\n010: y",
+            "the result would repeat the key '010' in m (line 3)",
+        ),
+        (
+            "1.5 and 1.50",
+            "1.5: x\n1.50: y",
+            "the result would repeat the key '1.50' in m (line 3)",
+        ),
+        (
+            ".inf and .Inf",
+            ".inf: x\n.Inf: y",
+            "the result would repeat the key '.Inf' in m (line 3)",
+        ),
+        (
+            "a quoted 1 and a tagged one",
+            '"1": x\n!!str 1: y',
+            "the result would repeat the key '1' in m (line 3)",
+        ),
+        (
+            'yes and "yes"',
+            'yes: x\n"yes": y',
+            "the result would repeat the key 'yes' in m (line 3)",
+        ),
+    ]
+    for label, content, message in repeats:
+        _refused(
+            f"yaml replace_value a mapping with {label}",
+            _edit_result(
+                "test_fyv.yaml",
+                "m:\n  z: 1\n",
+                lambda a, c=content: a.replace_value("m", c),
+            ),
+            message,
+        )
+
+    # Repeats are counted per path and key, in the mappings that have them: a
+    # repeat in the file stays editable, another one in a sequence item is refused.
+    seq = "l:\n  - a: 1\n    a: 2\n  - c: 1\n"
+    _refused(
+        "yaml replace_value a second repeat in another sequence item",
+        _edit_result(
+            "test_fyv.yaml",
+            seq,
+            lambda a: a.replace_value("l", "- a: 1\n  a: 2\n- a: 3\n  a: 4"),
+        ),
+        "the result would repeat the key 'a' in l[] (line 5)",
+    )
+    _exact(
+        "yaml replace_value moves the repeated item, which is no new repeat",
+        _edit_result(
+            "test_fyv.yaml",
+            seq,
+            lambda a: a.replace_value("l", "- c: 1\n- a: 1\n  a: 2"),
+        ),
+        "l:\n  - c: 1\n  - a: 1\n    a: 2\n",
+    )
+    _exact(
+        "yaml replace_value keeps the one repeated item",
+        _edit_result(
+            "test_fyv.yaml",
+            seq,
+            lambda a: a.replace_value("l", "- a: 1\n  a: 2\n- c: 2"),
+        ),
+        "l:\n  - a: 1\n    a: 2\n  - c: 2\n",
+    )
+    _exact(
+        "yaml a key repeated three times in one mapping is one repeat",
+        _edit_result(
+            "test_fyv.yaml",
+            "m:\n  a: 1\n  a: 2\n  a: 3\nz: 1\n",
+            lambda a: a.replace_value("z", "2"),
+        ),
+        "m:\n  a: 1\n  a: 2\n  a: 3\nz: 2\n",
+    )
+    _refused(
+        "yaml replace_value a repeat in a second mapping of the same path",
+        _edit_result(
+            "test_fyv.yaml",
+            "m:\n  - a: 1\n    a: 2\n  - b: 1\n",
+            lambda a: a.replace_value("m", "- a: 1\n  a: 2\n- a: 5\n  a: 6\n- b: 1"),
+        ),
+        "the result would repeat the key 'a' in m[]",
+    )
 
 
 def test_python_literals():
@@ -28911,6 +32937,7 @@ if __name__ == "__main__":
     test_deeper_comments()
     test_go_grouped_parameters()
     test_byte_order_mark()
+    test_feedback_tool_errors()
     test_lone_surrogate()
     test_python_list_append()
     test_final_review_followups()
@@ -28919,6 +32946,7 @@ if __name__ == "__main__":
     test_keyword_targets()
     test_listed_targets_everywhere()
     test_listed_data()
+    test_feedback_remove_import()
     test_depths_agree()
     test_js_trailing_comments()
     test_find_references_line_order()
@@ -28935,6 +32963,7 @@ if __name__ == "__main__":
     test_comments_ending_code()
     test_target_resolution_followups()
     test_body_snippets()
+    test_feedback_snippet_indentation()
     test_content_layout()
     test_lists_docstrings_bodies()
     test_snippet_layout_followups()
@@ -28946,11 +32975,13 @@ if __name__ == "__main__":
     test_final_ruby_method_clauses()
     test_final_cpp_method_access()
     test_final_import_groups()
+    test_feedback_yaml_values()
     test_final_import_name_order()
     test_final_import_directives()
     test_final_parameter_order()
     test_final_cpp_method_sections()
     test_final_ruby_clause_layout()
+    test_feedback_jsonc_and_indent()
 
     # Reset all fixtures to clean state after tests
     for lang in FIXTURES:

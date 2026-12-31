@@ -1,4 +1,5 @@
 import ast
+import bisect
 import difflib
 import functools
 import json
@@ -6,6 +7,8 @@ import os
 import re
 import sys
 import warnings
+
+from tree_sitter import Node
 
 from ast_editor.parser import (
     C_EXTS,
@@ -17,6 +20,7 @@ from ast_editor.parser import (
     TreeSitterParser,
     c_name,
     first_syntax_error,
+    json_trailing_comma_offsets,
     split_config_path,
     toml_key_names,
 )
@@ -32,12 +36,75 @@ def _split_lines(text: str) -> list[str]:
     return lines
 
 
+def _squeeze_space(text: str) -> str:
+    """`text` with each run of whitespace outside string literals as one
+    space, and no whitespace at its ends. Outside literals, whitespace next
+    to a bracket or comma is dropped and so is a comma before a closing
+    bracket, so `import {\\n  a,\\n  b,\\n} from 'm'` reads as
+    `import {a,b} from 'm'`, as `import { a, b } from 'm'` does. A literal
+    in single or double quotes (on one line) or backticks is copied as it
+    is, a backslash escaping the next character; a quote that nothing
+    closes is a plain character."""
+    parts: list[tuple[str, bool]] = []  # (text, is a string literal)
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch.isspace():
+            while i < n and text[i].isspace():
+                i += 1
+            parts.append((" ", False))
+            continue
+        if ch in "'\"`":
+            j = i + 1
+            while j < n and text[j] != ch:
+                if text[j] == "\\":
+                    j += 1
+                elif text[j] == "\n" and ch != "`":
+                    j = n
+                j += 1
+            if j < n:
+                parts.append((text[i : j + 1], True))
+                i = j + 1
+                continue
+        parts.append((ch, False))
+        i += 1
+    out: list[str] = []
+    code: list[str] = []
+    for piece, literal in parts + [("", True)]:
+        if literal:
+            run = re.sub(r" ?([{}()\[\],]) ?", r"\1", "".join(code))
+            out.append(re.sub(r",([})\]])", r"\1", run))
+            code = []
+            out.append(piece)
+        else:
+            code.append(piece)
+    return "".join(out).strip()
+
+
+def _drop_semicolon(text: str) -> str:
+    """`text` without one `;` that ends it, and the blanks before that `;`."""
+    text = text.rstrip()
+    return text[:-1].rstrip() if text.endswith(";") else text
+
+
 def _content_lines(text: str) -> list[str]:
     """Split caller content (code, comments, values) into lines the same
     way: on "\\n" only, after turning CRLF into LF, so a form feed, U+2028
     or other separator inside a string literal stays where it was written.
     A final line break ends the last line rather than adding an empty one."""
     return _split_lines(text.replace("\r\n", "\n"))
+
+
+_LEADING_BREAKS = re.compile(r"\A(?:[ \t]*\r?\n)+")
+_TRAILING_BREAKS = re.compile(r"(?:\r?\n[ \t]*)+\Z")
+
+
+def _trim_breaks(text: str) -> str:
+    """`text` without the line breaks (and the blank lines they make) before
+    its first and after its last line of text: the value of a key or an
+    array element is written where it goes, and a break around it would
+    leave a blank line or a key with nothing after its colon."""
+    return _TRAILING_BREAKS.sub("", _LEADING_BREAKS.sub("", text))
 
 
 def _trailing_blank_lines(lines: list[str]) -> int:
@@ -47,6 +114,162 @@ def _trailing_blank_lines(lines: list[str]) -> int:
     while n < len(lines) and not lines[-1 - n].strip(" \t"):
         n += 1
     return n
+
+
+# A block scalar header (`|`, `>-`, `|+2`, `|2+`) that ends a line, maybe
+# before a comment.
+_YAML_SCALAR_HEADER = re.compile(r"(?m)(?:^|[\s:-])[|>][-+0-9]*[ \t]*(?:#.*)?$")
+# The scalar forms the YAML 1.2 core schema types (a quoted scalar, and any
+# other plain one, is a string).
+_YAML_CORE_NULL = re.compile(r"null|Null|NULL|~")
+_YAML_CORE_BOOL = re.compile(r"true|True|TRUE|false|False|FALSE")
+_YAML_CORE_INT = re.compile(r"[-+]?[0-9]+|0o[0-7]+|0x[0-9a-fA-F]+")
+_YAML_CORE_FLOAT = re.compile(
+    r"[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN)"
+)
+_YAML_KEY_PROPERTIES = re.compile(r"(?:[&!][^\s]*\s+)+")
+
+
+def _yaml_value_text(content: str) -> str:
+    """
+    Caller content for a YAML value: line breaks as LF, none before it, and
+    none after it, which would only move a scalar below its key, unless its
+    last block scalar header keeps trailing lines (`|+`): the blank lines
+    that end the content are then part of its value.
+    """
+    content = content.replace("\r\n", "\n").lstrip("\n")
+    headers = list(_YAML_SCALAR_HEADER.finditer(content))
+    if headers and "+" in headers[-1].group():
+        return content
+    return content.rstrip("\n")
+
+
+def _yaml_content_end(node) -> int:
+    """
+    The end byte of the last content of a YAML node: what it holds, not the
+    comments (a block node's range takes in the comment lines that follow
+    its last entry, and the blank lines between them).
+    """
+    while True:
+        if node.type == "block_scalar":
+            # Its header's comment (`| # note`) is no entry after its text.
+            return node.end_byte
+        kids = [c for c in node.children if "comment" not in c.type]
+        if not kids:
+            return node.end_byte
+        last = kids[-1]
+        trailing = any(
+            "comment" in c.type and c.start_byte >= last.end_byte for c in node.children
+        )
+        if last.end_byte != node.end_byte and not trailing:
+            # A node that is longer than its children, a block scalar.
+            return node.end_byte
+        node = last
+
+
+_YAML_TAG_KINDS = {
+    "map": "map",
+    "set": "map",
+    "seq": "seq",
+    "omap": "seq",
+    "pairs": "seq",
+    **dict.fromkeys(
+        (
+            "str",
+            "int",
+            "float",
+            "bool",
+            "null",
+            "binary",
+            "timestamp",
+            "merge",
+            "value",
+        ),
+        "scalar",
+    ),
+}
+
+
+def _yaml_tag_fits(tag: str, kind: str) -> bool:
+    """
+    Whether the YAML tag (`!!map`, `!<tag:yaml.org,2002:seq>`) can stay in
+    front of a value of `kind` ("map", "seq" or "scalar"): a core schema tag
+    of another kind would make the file unloadable (`!!map foo`). Any other
+    tag is the caller's to keep.
+    """
+    name = (
+        tag[2:]
+        if tag.startswith("!!")
+        else tag[1:].removeprefix("<tag:yaml.org,2002:").removesuffix(">")
+    )
+    if tag.startswith("!") and not tag.startswith("!!") and tag[1:] == name:
+        return True
+    return _YAML_TAG_KINDS.get(name, kind) == kind
+
+
+# A key identity (_yaml_key_identity): a kind and the value of that kind.
+_YamlIdentity = tuple[str, object]
+# The path of a mapping (_yaml_key_repeats): the number of its document, then
+# the identity of each key down to it, with None for a sequence item.
+_YamlPath = tuple[int | _YamlIdentity | None, ...]
+# A repeated key: (path of its mapping, identity, 1-based line, name).
+_YamlRepeat = tuple[_YamlPath, _YamlIdentity, int, str]
+
+
+def _yaml_key_identity(text: str) -> _YamlIdentity:
+    """
+    What a YAML key's source text (its anchor and tag included) stands for,
+    by the YAML 1.2 core schema: a quoted scalar is a string, and a plain one
+    that the schema reads as null, a boolean, an integer (decimal, 0o octal,
+    0x hex) or a float is typed, so `1` and `01` are one key and `1` and
+    `"1"` are two. Any other plain scalar is a string; so is one with a
+    `!!str` tag, and one with another tag is told apart by it. YAML 1.1 forms
+    (yes, 0777 as octal) get no special reading.
+    """
+    text = text.strip()
+    tag = None
+    props = _YAML_KEY_PROPERTIES.match(text)
+    if props is not None:
+        tags = re.findall(r"![^\s]*", props.group())
+        tag = tags[-1] if tags else None
+        text = text[props.end() :]
+    name = TreeSitterParser.yaml_key_name(text)
+    if tag is not None:
+        return ("str", name) if tag in ("!", "!!str") else ("tag " + tag, name)
+    if text[:1] in ("'", '"'):
+        return ("str", name)
+    if _YAML_CORE_NULL.fullmatch(text):
+        return ("null", None)
+    if _YAML_CORE_BOOL.fullmatch(text):
+        return ("bool", text.lower() == "true")
+    if _YAML_CORE_INT.fullmatch(text):
+        try:
+            if text.startswith("0o"):
+                return ("int", int(text, 8))
+            if text.startswith("0x"):
+                return ("int", int(text, 16))
+            return ("int", int(text))
+        except ValueError:
+            # More digits than Python converts.
+            return ("int text", text.lstrip("+"))
+    if _YAML_CORE_FLOAT.fullmatch(text):
+        lowered = text.lower().lstrip("+-")
+        if lowered == ".nan":
+            return ("float", "nan")
+        if lowered == ".inf":
+            return ("float", float("-inf") if text.startswith("-") else float("inf"))
+        return ("float", float(text))
+    return ("str", name)
+
+
+def _yaml_identity_name(identity: _YamlIdentity) -> str:
+    """A key's name for a message, from its _yaml_key_identity."""
+    kind, value = identity
+    if kind == "null":
+        return "null"
+    if kind == "bool":
+        return "true" if value else "false"
+    return str(value)
 
 
 def _python_syntax_error(source: bytes) -> SyntaxError | None:
@@ -86,6 +309,11 @@ def _json_syntax_error(source: bytes) -> ValueError | None:
 
 _JS_EXTS = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx")
 _CONFIG_EXTS = (".json", ".yml", ".yaml", ".toml")
+
+# The files whose values (replace_value, add_key, append_to_array) are written
+# without the line breaks around them (_trim_breaks): JSON, TOML, Python and
+# JS/TS literals. YAML puts a value on the lines below its key (_fill_yaml_value).
+_VALUE_EXTS = (".json", ".toml", ".py", *_JS_EXTS)
 
 # The tokens that end a statement or an entry where others may follow it
 # on its line (`x = 1; y = 2`, `{ a: 1, b: 2 }`).
@@ -357,6 +585,24 @@ class _Span:
     def __init__(self, first, last):
         self.start_byte, self.start_point = first.start_byte, first.start_point
         self.end_byte, self.end_point = last.end_byte, last.end_point
+
+
+class _MaskedComma:
+    """A JSONC trailing comma that the parser sees as a space (see
+    mask_json_trailing_commas), standing in for the `,` node the container
+    would have if it parsed: _children_with_commas puts it among the
+    container's children."""
+
+    type = ","
+    is_named = False
+    children: tuple[Node, ...] = ()
+
+    def __init__(self, src: bytes, offset: int):
+        self.start_byte, self.end_byte = offset, offset + 1
+        row = src.count(b"\n", 0, offset)
+        # tree-sitter's columns are bytes, not characters.
+        column = offset - (src.rfind(b"\n", 0, offset) + 1)
+        self.start_point, self.end_point = (row, column), (row, column + 1)
 
 
 def _refusing_lone_surrogates(cls):
@@ -1617,6 +1863,8 @@ class Applier:
         # format (JSON / YAML / TOML / Python literal).
         if content.startswith("\n"):
             content = content.lstrip("\n")
+        if self.parser.ext in _VALUE_EXTS:
+            content = _trim_breaks(content)
 
         # YAML block sequences need line-based replacement with reindenting:
         # the sequence's AST range starts at the first `-` character (not at
@@ -1626,21 +1874,124 @@ class Applier:
         # existing column of the first `-`.
         ext = self.parser.ext
         if ext in (".yml", ".yaml"):
+            content = _yaml_value_text(content)
             resolved = self._resolve_yaml_value(node)
+            pair = self.parser.find_yaml_pair(self.parser.tree.root_node, target)
+            if (
+                pair is not None
+                and pair.type == "block_mapping_pair"
+                and pair.child_by_field_name("value") == node
+            ):
+                # A value of several lines, or one that starts a block, goes
+                # on the lines below its key, deeper than it, as a key with
+                # no value gets one (_fill_yaml_value): written in place,
+                # only its first line would follow the key's indentation.
+                lines = _content_lines(content)
+                dash = re.match(r"[ \t]*-(?:[ \t]|$)", content) is not None
+                if len(lines) > 1 or _YAML_BLOCK_START.match(content):
+                    if not (
+                        dash
+                        and resolved is not None
+                        and resolved.type == "block_sequence"
+                    ):
+                        return self._fill_yaml_value(pair, content, node)
+                elif (
+                    resolved is not None
+                    and resolved.type == "block_sequence"
+                    and any(ln.strip() for ln in lines)
+                ):
+                    return self._fill_yaml_value(pair, content, node)
+                elif (
+                    resolved is not None
+                    and resolved.type == "block_mapping"
+                    and any(c.type in ("anchor", "tag") for c in node.children)
+                ):
+                    # Its anchor and tag stay on the key's line.
+                    return self._fill_yaml_value(pair, content, node)
             if resolved is not None and resolved.type == "block_sequence":
                 return self._replace_yaml_block_sequence(resolved, content)
 
         source_bytes = self.parser.source_bytes
         start, end = node.start_byte, node.end_byte
+        if ext in (".yml", ".yaml"):
+            # The comment and blank lines that follow a block value stay, and
+            # so do its anchor and tag unless the content has its own.
+            end = min(end, max(_yaml_content_end(node), start))
+            start, prefix = self._yaml_keep_properties(node, content, start, prefix)
         if not entry and ext not in _CONFIG_EXTS:
             # A variable, constant or field of a source file: its value
             # alone, not the declaration that find_node_by_name returns.
             start, end, prefix = self._declared_value(node, target)
+        # A value of several lines goes to the depth of the line it starts on.
+        content = self._indent_continuation(
+            content, self._get_indent(self.lines[source_bytes.count(b"\n", 0, start)])
+        )
         content_bytes = (prefix + content).encode("utf-8")
 
         new_bytes = source_bytes[:start] + content_bytes + source_bytes[end:]
         self._write_bytes(new_bytes)
         return "Update successful"
+
+    def _yaml_keep_properties(
+        self, node, content: str, start: int, prefix: str
+    ) -> tuple[int, str]:
+        """
+        For replace_value of the YAML value `node` by `content` written in
+        place of the whole node (start, with the text before it, prefix): the
+        start moved past the anchor and tag of the old value, which stay
+        before the new one unless it has its own, or is an alias, which takes
+        none.
+        """
+        props = [c for c in node.children if c.type in ("anchor", "tag")]
+        if not props or content.lstrip()[:1] in ("&", "!", "*"):
+            return start, prefix
+        kept = self._yaml_kept_properties(node, content)
+        if len(kept) < len(props):
+            # A tag that does not fit the new value goes; the rest stays.
+            return start, "".join(kept_text + " " for kept_text in kept) + prefix
+        value = next(
+            (c for c in node.children if c not in props and "comment" not in c.type),
+            None,
+        )
+        if value is None:
+            return props[-1].end_byte, " " + prefix
+        return value.start_byte, prefix
+
+    def _yaml_kept_properties(self, old, content: str) -> list[str]:
+        """
+        The anchor and tag of the YAML value node `old`, as written, that
+        stay in front of `content` replacing it: not a tag of a core schema
+        type that the content is not (`!!map` before a scalar).
+        """
+        source = self.parser.source_bytes
+        kind = self._yaml_content_kind(content)
+        kept = []
+        for child in old.children:
+            if child.type not in ("anchor", "tag"):
+                continue
+            text = source[child.start_byte : child.end_byte].decode("utf-8")
+            if child.type == "tag" and not _yaml_tag_fits(text, kind):
+                continue
+            kept.append(text)
+        return kept
+
+    def _yaml_content_kind(self, content: str) -> str:
+        """The kind of the YAML value `content`: "map", "seq" or "scalar"."""
+        node = self.parser.parse(content.encode("utf-8")).root_node
+        while node is not None:
+            if node.type in ("block_mapping", "flow_mapping"):
+                return "map"
+            if node.type in ("block_sequence", "flow_sequence"):
+                return "seq"
+            node = next(
+                (
+                    c
+                    for c in node.named_children
+                    if c.type not in ("anchor", "tag", "comment")
+                ),
+                None,
+            )
+        return "scalar"
 
     def _find_entry_value(self, target: str):
         """
@@ -2609,7 +2960,7 @@ class Applier:
         row, column = node.end_point
         return row - 1 if column == 0 and row > node.start_point[0] else row
 
-    def _save(self) -> str:
+    def _save(self, keep_blanks: int = 0, block_final: bool = False) -> str:
         """
         Write self.lines back to the file. _split_lines dropped only the final
         newline, so adding it back rebuilds untouched lines exactly, blank
@@ -2618,11 +2969,15 @@ class Applier:
         otherwise strand the blank lines that separated it from the one
         before. The lines at either end that are still those read from the
         file (the same objects, which slicing self.lines keeps) are those
-        the edit left alone, for _mixed_line_breaks.
+        the edit left alone, for _mixed_line_breaks. `keep_blanks` is how many
+        of the blank lines at the end an edit wrote on purpose (a YAML `|+`
+        value's), and `block_final` is _write_text's flag of the same name.
         """
         lines = self.lines
-        excess = _trailing_blank_lines(lines) - _trailing_blank_lines(
-            _split_lines(self.parser.source_code)
+        excess = (
+            _trailing_blank_lines(lines)
+            - _trailing_blank_lines(_split_lines(self.parser.source_code))
+            - keep_blanks
         )
         if excess > 0:
             lines = lines[: len(lines) - excess]
@@ -2639,18 +2994,24 @@ class Applier:
         # Only lines with a line break count: not a last one without.
         if tail and not self.parser.final_newline:
             tail -= 1
-        self._write_text("\n".join(lines) + "\n", (head, tail))
+        self._write_text("\n".join(lines) + "\n", (head, tail), block_final)
         return "Update successful"
 
-    def _write_text(self, new_source: str, kept: tuple[int, int] | None = None) -> None:
+    def _write_text(
+        self,
+        new_source: str,
+        kept: tuple[int, int] | None = None,
+        block_final: bool = False,
+    ) -> None:
         """
         Single exit point for every edit (_save and _write_bytes both end
         here): normalise line endings, refuse a result that would not parse,
         then write the file in its own newline style (in a file that mixes
         CRLF and LF, each line's own, see _mixed_line_breaks, `kept` being
         what _save or _write_bytes know of the lines the edit left alone),
-        its last line without a line break when the file's had none, and
-        refresh the parser.
+        its last line without a line break when the file's had none (unless
+        `block_final` is set, a YAML value write, and that line ends a block
+        scalar, which would lose its own line break), and refresh the parser.
         """
         # Internal text is LF (see TreeSitterParser); caller-provided content
         # may still carry CRLF.
@@ -2673,12 +3034,18 @@ class Applier:
                     f"can't be written as UTF-8. {self.filepath} was not modified."
                 ) from e
             self._check_syntax(data)
+            if self.parser.ext in (".yml", ".yaml"):
+                self._check_yaml_repeats(data)
+            elif self.parser.ext == ".toml":
+                self._check_toml_spec(new_source)
         except ApplierError:
             # Line-based edits change self.lines before saving; undo that so
             # this instance still mirrors the untouched file.
             self.lines = list(self._read_lines)
             raise
-        if not self.parser.final_newline:
+        if not self.parser.final_newline and not (
+            block_final and self._ends_in_block_scalar(data)
+        ):
             # The file's last line had no line break (see TreeSitterParser),
             # and the new last line gets none either.
             new_source = new_source[:-1]
@@ -2694,6 +3061,19 @@ class Applier:
         with open(self.filepath, "w", encoding="utf-8", newline="") as f:
             f.write(new_source)
         self._refresh_parser_state()
+
+    def _ends_in_block_scalar(self, data: bytes) -> bool:
+        """Whether the YAML in data ends with a block scalar (`|` or `>`)."""
+        if self.parser.ext not in (".yml", ".yaml"):
+            return False
+        root = self.parser.parse(data).root_node
+        end = len(data.rstrip())
+        if root.has_error or not end:
+            return False
+        node = root.descendant_for_byte_range(end - 1, end)
+        while node is not None and node.type != "block_scalar":
+            node = node.parent
+        return node is not None
 
     def _mixed_line_breaks(self, text: str, kept: tuple[int, int] | None = None) -> str:
         """
@@ -2751,6 +3131,108 @@ class Applier:
             "".join(line + line_break for line, line_break in zip(new, result)) + rest
         )
 
+    def _check_yaml_repeats(self, new_bytes: bytes) -> None:
+        """
+        Raise ApplierError if new_bytes would repeat a key in more YAML
+        mappings (block or flow, at any depth) than the file did: the grammar
+        accepts a repeated key, but a YAML loader keeps only one of them or
+        refuses the file. Keys compare by what they stand for
+        (_yaml_key_identity): plain, 'single' and "double" quoted forms of
+        one text are one key, and so are `1` and `01`, but not `1` and
+        `"1"`. The mappings that repeat a key are counted per path (without
+        the numbers of sequence items) and key, so a repeat the file already
+        had stays editable, even when items move, and one more in another
+        item is refused. A file that does not parse is not checked. The
+        result is parsed once more, and the file only when the result has a
+        repeat.
+        """
+        new_root = self.parser.parse(new_bytes).root_node
+        if new_root.has_error:
+            return
+        repeats = self._yaml_key_repeats(new_root, new_bytes)
+        if not repeats:
+            return
+        old_root = self.parser.tree.root_node
+        known: dict[tuple[_YamlPath, _YamlIdentity], int] = {}
+        for _where, ident, _line, _name in self._yaml_key_repeats(
+            old_root, self.parser.source_bytes
+        ):
+            known[(_where, ident)] = known.get((_where, ident), 0) + 1
+        groups: dict[tuple[_YamlPath, _YamlIdentity], list[_YamlRepeat]] = {}
+        for repeat in repeats:
+            groups.setdefault((repeat[0], repeat[1]), []).append(repeat)
+        grown = [
+            rows[-1]
+            for group, rows in groups.items()
+            if len(rows) > known.get(group, 0)
+        ]
+        if grown:
+            where, _ident, line, name = min(grown, key=lambda r: r[2])
+            shown = ""
+            for part in where:
+                if part is None:
+                    shown += "[]"
+                elif isinstance(part, tuple):
+                    shown += ("." if shown else "") + _yaml_identity_name(part)
+            raise ApplierError(
+                f"Edit refused: the result would repeat the key '{name}' in "
+                f"{shown or 'the top level'} (line {line}). "
+                f"{self.filepath} was not modified."
+            )
+
+    def _yaml_key_repeats(self, root, source: bytes) -> list[_YamlRepeat]:
+        """
+        The keys that a YAML mapping at any depth of the stream repeats, as
+        (path of the mapping, key identity, 1-based line of its first repeat
+        in the mapping, key name), one for each mapping and key, in document
+        order. A path is the identities (_yaml_key_identity) of the keys down
+        to the mapping, with None for a sequence item and the number of the
+        document first: no item numbers, so a key is the same before and
+        after an edit that moves items. The merge key `<<` and an alias key
+        are not compared.
+        """
+        found: list[_YamlRepeat] = []
+        stack: list[tuple[Node, _YamlPath]] = [(root, ())]
+        order = 0
+        while stack:
+            node, path = stack.pop()
+            if node.type == "document":
+                path = (order,)
+                order += 1
+            if node.type in ("block_mapping", "flow_mapping"):
+                seen: set[_YamlIdentity] = set()
+                reported: set[_YamlIdentity] = set()
+                for entry in self.parser.yaml_entries(node):
+                    key_node = self.parser.yaml_entry_key(entry)
+                    if key_node is None:
+                        continue
+                    text = source[key_node.start_byte : key_node.end_byte].decode(
+                        "utf-8", "replace"
+                    )
+                    # An anchor or tag in front of a key is no part of its name.
+                    name = self.parser.yaml_key_name(
+                        _YAML_KEY_PROPERTIES.sub("", text.strip(), count=1)
+                    )
+                    if name == "<<" or name.startswith("*"):
+                        continue
+                    ident = _yaml_key_identity(text)
+                    if ident in seen and ident not in reported:
+                        reported.add(ident)
+                        found.append((path, ident, key_node.start_point[0] + 1, name))
+                    seen.add(ident)
+                    if entry.type != "flow_node":
+                        value = entry.child_by_field_name("value")
+                        if value is not None:
+                            stack.append((value, path + (ident,)))
+                continue
+            for child in reversed(node.named_children):
+                if node.type in ("block_sequence", "flow_sequence"):
+                    stack.append((child, path + (None,)))
+                else:
+                    stack.append((child, path))
+        found.sort(key=lambda r: r[2])
+        return found
+
     def _check_syntax(self, new_bytes: bytes) -> None:
         """
         Raise ApplierError if new_bytes would not parse although the current
@@ -2793,10 +3275,16 @@ class Applier:
                 return
         elif bad is None:
             return
+        # The standard library's error is no guide in a JSONC file (comments,
+        # trailing commas): it is at the first of those, not at the error.
+        jsonc = (
+            ext == ".json"
+            and self._stdlib_syntax_error(self.parser.source_bytes) is not None
+        )
         if (
             bad is not None
             and ts_was_clean
-            and (stdlib is None or stdlib[0] in (None, bad.start_point[0] + 1))
+            and (stdlib is None or jsonc or stdlib[0] in (None, bad.start_point[0] + 1))
         ):
             problem = self._describe_syntax_error(bad, new_bytes)
         else:
@@ -3389,7 +3877,16 @@ class Applier:
 
     def remove_import(self, import_text: str) -> str:
         """
-        Remove a matching import statement from the file. Matches by stripped text content.
+        Remove an import statement: the first one (_import_statements) whose
+        text, each run of whitespace outside string literals being one
+        space and one `;` that ends it left out, is the argument's, with or
+        without the comment that ends its line. A Go import in a block goes
+        by its spec (`"fmt"`, `f "fmt"`), with or without `import ` before
+        it. A whole line made only of import statements (`import os; import
+        sys`) goes with all of them. A line that holds imports and other
+        code, or is a line of an import over several lines, is refused
+        with a message that says so; one that holds no import is no import
+        statement. See _delete_import for how the statement goes.
         """
         valid_types = self._import_node_types()
         if not valid_types:
@@ -3398,12 +3895,294 @@ class Applier:
             )
 
         stripped = import_text.strip()
-        for i, line in enumerate(self.lines):
-            if line.strip() == stripped:
-                self.lines = self.lines[:i] + self.lines[i + 1 :]
-                return self._save()
+        wanted = _drop_semicolon(_squeeze_space(stripped))
+        statements = list(self._import_statements())
+        for node, forms in statements:
+            if wanted in forms:
+                return self._delete_import(node)
 
+        src = self.parser.source_bytes
+        spans = [
+            (
+                node,
+                forms,
+                node.start_point[0],
+                src.count(b"\n", 0, self._import_code_end(node)),
+            )
+            for node, forms in statements
+        ]
+        for row, line in enumerate(self.lines):
+            if _drop_semicolon(_squeeze_space(line)) != wanted:
+                continue
+            here = [s for s in spans if s[2] <= row <= s[3]]
+            # A Go spec is inside the declaration of its block: the spec counts.
+            here = [
+                s
+                for s in here
+                if not any(
+                    o is not s
+                    and o[0].start_byte >= s[0].start_byte
+                    and o[0].end_byte <= s[0].end_byte
+                    for o in here
+                )
+            ]
+            if not here:
+                continue
+            for _node, _forms, first, last in here:
+                if first != last:
+                    raise ApplierError(
+                        f"'{stripped}' is part of the import statement at line {first + 1}; "
+                        f"pass the whole statement (in {self.filepath})"
+                    )
+            if self._import_line_has_code(row, [s[0] for s in here]):
+                named = ", ".join(f"'{s[1][0]}'" for s in here)
+                raise ApplierError(
+                    f"'{stripped}' mixes import statements and other code on one line; "
+                    f"pass one of its imports: {named} (in {self.filepath})"
+                )
+            self.lines = self.lines[:row] + self.lines[row + 1 :]
+            return self._save()
+
+        if any(line.strip() == stripped for line in self.lines):
+            raise ApplierError(
+                f"'{stripped}' is not an import statement in {self.filepath}"
+            )
         raise ApplierError(f"Import '{import_text}' not found in {self.filepath}")
+
+    def _import_line_has_code(self, row: int, nodes: list[Node]) -> bool:
+        """Whether line `row` holds anything besides the import statements
+        `nodes`, blanks, `;` and comments."""
+        src = self.parser.source_bytes
+        root = self.parser.tree.root_node
+        pos = 0
+        for _ in range(row):
+            pos = src.index(b"\n", pos) + 1
+        line_end = src.find(b"\n", pos)
+        line_end = len(src) if line_end < 0 else line_end
+        spans = [(n.start_byte, self._import_code_end(n)) for n in nodes]
+        while pos < line_end:
+            if src[pos : pos + 1] in (b" ", b"\t", b"\r", b";"):
+                pos += 1
+                continue
+            inside = next((e for s, e in spans if s <= pos < e), None)
+            if inside is not None:
+                pos = inside
+                continue
+            found = root.descendant_for_byte_range(pos, pos + 1)
+            if found is None or "comment" not in found.type or found.start_byte != pos:
+                return True
+            pos = max(found.end_byte, pos + 1)
+        return False
+
+    def _import_statements(self):
+        """
+        The import statements of the file, in source order and wherever they
+        stand (in an `if` or a function too), as (node, forms): the node
+        to delete and the texts, whitespace outside string literals squeezed
+        (_squeeze_space), that name it: its code without a `;` that ends it,
+        and its code with the comment that ends its line. Those are the
+        node types of _import_node_types (a Ruby `call` only when it is a
+        `require`), a JS/TS re-export `export ... from 'x'`, a TypeScript
+        `import a = b.c` (also after `export`) and CommonJS `require`, and in Go the whole declaration and
+        each spec of its block, which is also named with `import ` before it
+        (a spec that is the whole of a declaration with no parentheses names
+        the declaration).
+        """
+        ext = self.parser.ext
+        types = self._import_node_types()
+        src = self.parser.source_bytes
+        root = self.parser.tree.root_node
+
+        def forms(node, prefix: str = "") -> tuple[str, ...]:
+            end = self._import_code_end(node)
+            code = _squeeze_space(src[node.start_byte : end].decode("utf-8"))
+            line_end = src.find(b"\n", end)
+            rest = src[end : len(src) if line_end < 0 else line_end]
+            pos = end + len(rest) - len(rest.lstrip(b" \t"))
+            found = (
+                root.descendant_for_byte_range(pos, pos + 1) if rest.strip() else None
+            )
+            named = [_drop_semicolon(prefix + code)]
+            if (
+                found is not None
+                and "comment" in found.type
+                and found.start_byte == pos
+            ):
+                named.append(
+                    _drop_semicolon(
+                        prefix
+                        + _squeeze_space(
+                            src[node.start_byte : end + len(rest)].decode("utf-8")
+                        )
+                    )
+                )
+            return tuple(named)
+
+        stack = [root]
+        while stack:
+            node = stack.pop()
+            if ext == ".go" and node.type == "import_declaration":
+                specs = []
+                for child in node.named_children:
+                    if child.type == "import_spec":
+                        specs.append(child)
+                    elif child.type == "import_spec_list":
+                        specs.extend(
+                            c for c in child.named_children if c.type == "import_spec"
+                        )
+                if node.named_children and node.named_children[0].type == "import_spec":
+                    # `import "fmt"`: the spec alone names the declaration.
+                    yield node, forms(node) + forms(specs[0])
+                    continue
+                yield node, forms(node)
+                for spec in specs:
+                    yield spec, forms(spec) + forms(spec, "import ")
+                continue
+            if ext == ".rb" and node.type in types:
+                if (
+                    self._is_ruby_require_call(node)
+                    and node.parent is not None
+                    and node.parent.type
+                    not in (
+                        "assignment",
+                        "argument_list",
+                        "array",
+                        "binary",
+                        "conditional",
+                        "pair",
+                        "if_modifier",
+                        "unless_modifier",
+                        "while_modifier",
+                        "until_modifier",
+                        "rescue_modifier",
+                    )
+                ):
+                    yield node, forms(node)
+                    continue
+            elif ext == ".rb" and node.type.endswith("_modifier"):
+                # `require 'a' if x`: the statement is the whole of it.
+                body = node.named_children[0] if node.named_children else None
+                if (
+                    body is not None
+                    and body.type in types
+                    and self._is_ruby_require_call(body)
+                ):
+                    yield node, forms(node)
+                    continue
+            elif node.type in types:
+                yield node, forms(node)
+                continue
+            if ext in _JS_EXTS and (
+                (
+                    node.type == "export_statement"
+                    and node.child_by_field_name("source") is not None
+                )
+                # TypeScript `import a = b.c`, also after `export`.
+                or node.type == "import_alias"
+                or (
+                    node.type == "export_statement"
+                    and any(c.type == "import_alias" for c in node.named_children)
+                )
+                or self._is_js_require(node)
+            ):
+                yield node, forms(node)
+                continue
+            stack.extend(reversed(node.children))
+
+    def _import_code_end(self, node) -> int:
+        """The byte where the code of an import statement ends (_code_end):
+        a C/C++ #include takes its line break and a comment after it on its
+        line, which are no part of it; a JS/TS statement takes the `;` that
+        starts a later line (`import a from 'a'\n;[1].map(f)`) no more than
+        the line break before it."""
+        ext = self.parser.ext
+        if ext in _JS_EXTS:
+            end = self._code_end(node)
+            src = self.parser.source_bytes
+            if src[end - 1 : end] == b";":
+                before = end - 1
+                while before > node.start_byte and src[before - 1 : before] in (
+                    b" ",
+                    b"\t",
+                    b"\r",
+                    b"\n",
+                ):
+                    before -= 1
+                if b"\n" in src[before : end - 1]:
+                    return before
+            return end
+        if ext not in C_EXTS + CPP_EXTS or node.type != "preproc_include":
+            return self._code_end(node)
+        return max(
+            c.end_byte
+            for c in node.children
+            if "comment" not in c.type and c.type != "\n"
+        )
+
+    def _delete_import(self, node) -> str:
+        """
+        Delete an import statement (and the `;` that follows it on its line).
+        One that has its lines to itself, with only a comment after it,
+        goes with those lines. One that shares a line with code goes with
+        the spaces that parted it from the code after it, or, when only a
+        comment follows it, from the code before it (the `;` that parted it
+        from that code too, in Python, Ruby and Go).
+        """
+        src = self.parser.source_bytes
+        start = node.start_byte
+        end = self._import_code_end(node)
+
+        def skip_blanks(pos: int) -> int:
+            while src[pos : pos + 1] in (b" ", b"\t"):
+                pos += 1
+            return pos
+
+        pos = skip_blanks(end)
+        if src[pos : pos + 1] == b";":
+            end = pos + 1
+        # What follows on the line: nothing, a comment, or code.
+        pos = skip_blanks(end)
+        root = self.parser.tree.root_node
+        while pos < len(src) and src[pos : pos + 1] != b"\n":
+            found = root.descendant_for_byte_range(pos, pos + 1)
+            if found is None or "comment" not in found.type or found.start_byte != pos:
+                break
+            pos = skip_blanks(max(found.end_byte, pos + 1))
+        line_start = src.rfind(b"\n", 0, start) + 1
+        ends_line = pos >= len(src) or src[pos : pos + 1] == b"\n"
+        if ends_line and not src[line_start:start].strip():
+            first = src.count(b"\n", 0, start)
+            last = src.count(b"\n", 0, pos)
+            self.lines = self.lines[:first] + self.lines[last + 1 :]
+            return self._save()
+
+        cut_start, cut_end = start, skip_blanks(end)
+
+        def skip_back(pos: int) -> int:
+            while pos > line_start and src[pos - 1 : pos] in (b" ", b"\t"):
+                pos -= 1
+            return pos
+
+        # A `;` that stands between statements (a sibling in the tree, as in
+        # Python, Ruby and Go) goes too, with the blanks before it, when
+        # nothing but a comment or a closing `)` / `}` follows the statement;
+        # one that ends the statement before it (JS, Java) stays.
+        closes = src[cut_end : cut_end + 1] in (b")", b"}")
+        if ends_line:
+            # Only a comment follows: the code before it keeps its own end.
+            cut_end = end
+        prev = node.prev_sibling
+        has_sep = (
+            prev is not None
+            and prev.type == ";"
+            and prev.end_byte == skip_back(cut_start)
+        )
+        if ends_line or (closes and has_sep):
+            cut_start = skip_back(cut_start)
+            if prev is not None and has_sep:
+                cut_start = skip_back(prev.start_byte)
+        self._write_bytes(src[:cut_start] + src[cut_end:], (cut_start, cut_end))
+        return "Update successful"
 
     def _refresh_parser_state(self) -> None:
         """Re-parse the file after a write so subsequent edits see fresh AST."""
@@ -3414,14 +4193,17 @@ class Applier:
         self._read_lines = tuple(self.lines)
 
     def _write_bytes(
-        self, new_bytes: bytes, span: tuple[int, int] | None = None
+        self,
+        new_bytes: bytes,
+        span: tuple[int, int] | None = None,
+        block_final: bool = False,
     ) -> None:
         """Write new LF source bytes to disk (via _write_text) and refresh
         parser state. `span`, when given, is the bytes [start, end) of the
         file that the edit replaced, all else being as it was: the lines
         before the one `start` is on, and those after the one `end` is on
         (from that one when it starts at `end` and stays whole), are left
-        alone (_mixed_line_breaks)."""
+        alone (_mixed_line_breaks). `block_final` is _write_text's."""
         kept = None
         if span is not None:
             src = self.parser.source_bytes
@@ -3434,7 +4216,7 @@ class Applier:
                 == b"\n"
             )
             kept = (src.count(b"\n", 0, start), tail if whole else max(tail - 1, 0))
-        self._write_text(new_bytes.decode("utf-8"), kept)
+        self._write_text(new_bytes.decode("utf-8"), kept, block_final)
 
     def _indent_unit(self, default: str) -> str:
         """
@@ -3475,6 +4257,98 @@ class Applier:
                 return prefix.decode("utf-8")
         return fallback
 
+    def _indent_continuation(self, content: str, base_indent: str) -> str:
+        """
+        `content`, a value or entry that may span lines, with its later
+        lines indented to `base_indent`, the indentation of the line it
+        starts on; the first line stays as written. The later lines are read
+        as relative to the first when one of them is indented less than
+        `base_indent` ('[\\n  "a"\\n]'): each gets `base_indent` in front of
+        its own indentation, hanging alignment included. When each is
+        indented that deep already, the content was written for its place
+        and goes in as written, so the two readings of the same text come
+        out alike. Only JSON, TOML, Python and JS/TS content moves, and only
+        when it holds no multi-line string literal (TOML `\"\"\"`, Python triple
+        quotes, a JS template literal) or line that ends in a backslash,
+        whose lines are part of a string's value; blank lines lose their
+        spaces. The content's own indentation follows the file's: where
+        `base_indent` has a tab (at column 0, where most of the file's
+        indented lines start with one) its leading spaces become tabs, by the
+        step it uses, and elsewhere its tabs become the file's indentation
+        unit in spaces, so no line has spaces before a tab.
+        """
+        ext = self.parser.ext
+        if ext not in (".json", ".toml", ".py") and ext not in _JS_EXTS:
+            return content
+        lines = _content_lines(content)
+        if len(lines) < 2:
+            return content
+        if any(line.endswith("\\") for line in lines):
+            return content
+        if ext in (".toml", ".py") and ('"""' in content or "'''" in content):
+            return content
+        if ext in _JS_EXTS and "`" in content:
+            return content
+        later = [line if line.strip() else "" for line in lines[1:]]
+        unit = self._indent_unit("    " if ext == ".py" else "  ")
+        tabs = ("\t" in base_indent) if base_indent else unit == "\t"
+        if unit == "\t":
+            unit = "    " if ext == ".py" else "  "
+
+        def indentation(line: str) -> str:
+            return line[: len(line) - len(line.lstrip(" \t"))]
+
+        if tabs:
+            step = min(
+                (len(ws) for ws in map(indentation, later) if ws and "\t" not in ws),
+                default=0,
+            )
+            if step and not any("\t" in indentation(line) for line in later):
+                for i, line in enumerate(later):
+                    spaces = len(indentation(line))
+                    if spaces:
+                        later[i] = (
+                            "\t" * (spaces // step)
+                            + " " * (spaces % step)
+                            + line[spaces:]
+                        )
+        else:
+            later = [
+                indentation(line).replace("\t", unit) + line.lstrip(" \t")
+                if line
+                else line
+                for line in later
+            ]
+        if not all(line.startswith(base_indent) for line in later if line):
+            later = [base_indent + line if line else line for line in later]
+        for i, line in enumerate(later):
+            if re.match(r"[ \t]* \t", line):
+                later[i] = indentation(line).replace("\t", unit) + line.lstrip(" \t")
+        return "\n".join([lines[0]] + later)
+
+    def _children_with_commas(self, container) -> list[Node | _MaskedComma]:
+        """container.children, with the trailing commas of a JSONC file
+        (which the parser reads as spaces, see mask_json_trailing_commas)
+        put back as `,` entries where they stand in the real bytes: those
+        directly in the container, not inside one of its entries."""
+        kids = list(container.children)
+        if not self.parser.json_trailing_commas:
+            return kids
+        src = self.parser.source_bytes
+        # The entries' ranges are in source order and do not overlap: a
+        # binary search finds the entry a comma could be inside.
+        entries = [k for k in kids if k.type not in ("{", "}", "[", "]", "comment")]
+        starts = [k.start_byte for k in entries]
+        for offset in json_trailing_comma_offsets(
+            src[container.start_byte : container.end_byte]
+        ):
+            offset += container.start_byte
+            i = bisect.bisect_right(starts, offset) - 1
+            if i < 0 or offset >= entries[i].end_byte:
+                kids.append(_MaskedComma(src, offset))
+        kids.sort(key=lambda k: k.start_byte)
+        return kids
+
     def _insert_entry(
         self,
         container,
@@ -3510,7 +4384,8 @@ class Applier:
         its line, else inline before it (`a, new, b`).
         """
         src = self.parser.source_bytes
-        open_brace, close_brace = container.children[0], container.children[-1]
+        kids = self._children_with_commas(container)
+        open_brace, close_brace = kids[0], kids[-1]
         base_indent = self._get_indent(self.lines[open_brace.start_point[0]])
         inner_indent = base_indent + self._indent_unit(default_unit)
         edits: list[tuple[int, int, str]] = []  # (start, end, replacement)
@@ -3521,9 +4396,13 @@ class Applier:
             target = entries[at]
             start = target.start_byte - target.start_point[1]
             if src[start : target.start_byte].strip():
-                edits.append((target.start_byte, target.start_byte, f"{entry}, "))
+                text = self._indent_continuation(
+                    entry, self._get_indent(self.lines[target.start_point[0]])
+                )
+                edits.append((target.start_byte, target.start_byte, f"{text}, "))
             else:
                 indent = src[start : target.start_byte].decode("utf-8")
+                entry = self._indent_continuation(entry, indent)
                 floor = (
                     self._last_row(entries[at - 1]) if at else open_brace.end_point[0]
                 )
@@ -3537,19 +4416,20 @@ class Applier:
             last = entries[-1]
             after = [
                 c
-                for c in container.children
+                for c in kids
                 if c.start_byte >= last.end_byte
                 and c.end_byte <= close_brace.start_byte
             ]
-            comma = after[0] if after and after[0].type == "," else None
+            comma, after = self._entry_comma(after)
             end = (comma or last).end_byte
             row = (comma or last).end_point[0]
-            for c in after[1 if comma else 0 :]:
+            for c in after:
                 if "comment" not in c.type or c.start_point[0] != row:
                     break
                 end, row = c.end_byte, c.end_point[0]
             if close_brace.start_point[0] > row:
                 indent = self._own_line_indent(entries, inner_indent)
+                entry = self._indent_continuation(entry, indent)
                 line_end = src.find(b"\n", end)
                 new_line = (
                     "\n" + indent + self._with_separator(entry, "," if comma else "")
@@ -3561,6 +4441,7 @@ class Applier:
                 # The bracket closes the last entry's line (`[1,\n     2]`):
                 # a new line at its indentation, the bracket after it.
                 indent = self._get_indent(self.lines[last.start_point[0]])
+                entry = self._indent_continuation(entry, indent)
                 edits.append(
                     (
                         end,
@@ -3572,10 +4453,14 @@ class Applier:
                 )
                 if comma is None:
                     edits.append((last.end_byte, last.end_byte, ","))
-            elif comma is not None:
-                edits.append((comma.end_byte, comma.end_byte, f" {entry},"))
             else:
-                edits.append((last.end_byte, last.end_byte, f", {entry}"))
+                entry = self._indent_continuation(
+                    entry, self._get_indent(self.lines[last.start_point[0]])
+                )
+                if comma is not None:
+                    edits.append((comma.end_byte, comma.end_byte, f" {entry},"))
+                else:
+                    edits.append((last.end_byte, last.end_byte, f", {entry}"))
         else:
             comma = "," if empty_trailing_comma else ""
             interior = src[open_brace.end_byte : close_brace.start_byte]
@@ -3585,7 +4470,9 @@ class Applier:
                 comments = [c for c in container.named_children if "comment" in c.type]
                 indent = self._own_line_indent(comments, inner_indent)
                 line_start = src.rfind(b"\n", 0, close_brace.start_byte) + 1
-                line = self._with_separator(entry, comma)
+                line = self._with_separator(
+                    self._indent_continuation(entry, indent), comma
+                )
                 if src[line_start : close_brace.start_byte].strip():
                     text = f"\n{indent}{line}\n{base_indent}"
                     edits.append((close_brace.start_byte, close_brace.start_byte, text))
@@ -3594,12 +4481,16 @@ class Applier:
             elif interior.strip():
                 # Only a comment between the braces: keep it, add after it.
                 pad = "" if interior[-1:].isspace() else " "
-                text = f"{pad}{entry} "
+                text = f"{pad}{self._indent_continuation(entry, base_indent)} "
                 edits.append((close_brace.start_byte, close_brace.start_byte, text))
             elif expand_empty:
-                text = f"\n{inner_indent}{self._with_separator(entry, comma)}\n{base_indent}"
+                line = self._with_separator(
+                    self._indent_continuation(entry, inner_indent), comma
+                )
+                text = f"\n{inner_indent}{line}\n{base_indent}"
                 edits.append((open_brace.end_byte, close_brace.start_byte, text))
             else:
+                entry = self._indent_continuation(entry, base_indent)
                 text = f" {entry} " if pad_empty else entry
                 edits.append((open_brace.end_byte, close_brace.start_byte, text))
 
@@ -3687,14 +4578,15 @@ class Applier:
                 + entries[idx + count :]
             )
         entry = entries[idx]
-        open_brace, close_brace = container.children[0], container.children[-1]
-        inner = container.children[1:-1]
+        kids = self._children_with_commas(container)
+        open_brace, close_brace = kids[0], kids[-1]
+        inner = kids[1:-1]
         # The entry's comma, then any comments on the same row.
         after = [c for c in inner if c.start_byte >= entry.end_byte]
-        comma = after[0] if after and after[0].type == "," else None
+        comma, rest = self._entry_comma(after)
         end = (comma or entry).end_byte
         row = (comma or entry).end_point[0]
-        for c in after[1 if comma else 0 :]:
+        for c in rest:
             if "comment" not in c.type or c.start_point[0] != row:
                 break
             end = c.end_byte
@@ -3717,6 +4609,9 @@ class Applier:
             and (comma is not None or idx == len(entries) - 1)
         )
 
+        # Where the entry stops: its comma stays (it separates what is left),
+        # a comment between the two goes with the entry.
+        stop = comma.start_byte if comma is not None else entry.end_byte
         if not others:
             cuts = [(open_brace.end_byte, close_brace.start_byte)]
         elif own_lines:
@@ -3740,7 +4635,7 @@ class Applier:
             and entries[idx - 1].end_byte <= c.start_byte < entry.start_byte
             for c in inner
         ):
-            cuts = [(entries[idx - 1].end_byte, entry.end_byte)]
+            cuts = [(entries[idx - 1].end_byte, stop)]
         elif idx > 0:
             # A comment after the entry before stays with it. That entry's
             # comma goes, except in Go, which needs it before a line break,
@@ -3769,12 +4664,12 @@ class Applier:
                 indent = opener_line[
                     : len(opener_line) - len(opener_line.lstrip(b" \t"))
                 ]
-                cuts.append((line_start, entry.end_byte, indent))
+                cuts.append((line_start, stop, indent))
             else:
                 start = entry.start_byte
                 while src[start - 1 : start] in (b" ", b"\t"):
                     start -= 1
-                cuts.append((start, entry.end_byte))
+                cuts.append((start, stop))
         else:
             cuts = [(entry.start_byte, (comma or entry).end_byte)]
 
@@ -3851,6 +4746,7 @@ class Applier:
         when it has to be (_yaml_key_source).
         """
         root = self.parser.tree.root_node
+        value = _yaml_value_text(value)
         key_text = self._yaml_key_source(key)
         name = self.parser.yaml_key_name(key_text)
         pair = None
@@ -3936,12 +4832,33 @@ class Applier:
             insert_line = len(self.lines)
             while insert_line and not self.lines[insert_line - 1].strip():
                 insert_line -= 1
-        self.lines = (
-            self.lines[:insert_line] + [indent + new_entry] + self.lines[insert_line:]
-        )
-        return self._save()
+        entry_lines = [indent + new_entry]
+        value_lines = _content_lines(value)
+        if len(value_lines) > 1 or _YAML_BLOCK_START.match(value):
+            # A value of several lines, or one that starts a block, goes
+            # below its key, one indentation unit deeper (as _fill_yaml_value
+            # writes it); a first line that is only a header stays after the
+            # colon.
+            head, below = "", value_lines
+            if len(value_lines) > 1 and _YAML_NODE_HEADER.fullmatch(
+                value_lines[0].strip(" \t")
+            ):
+                head, below = " " + value_lines[0].strip(" \t"), value_lines[1:]
+            entry_lines = [indent + key_text + ":" + head] + self._reindent(
+                below, indent + self._indent_unit("  ")
+            )
+        # A `|+` value's blank lines at the end of the file are its value, and
+        # so would be those of the file that come after it.
+        keep = _trailing_blank_lines(value_lines)
+        rest = self.lines[insert_line:]
+        at_end = not any(line.strip() for line in rest)
+        if keep and at_end:
+            rest = []
+        self.lines = self.lines[:insert_line] + entry_lines + rest
+        # A block scalar keeps its line break where it ends the file.
+        return self._save(keep, at_end)
 
-    def _fill_yaml_value(self, pair, content: str) -> str:
+    def _fill_yaml_value(self, pair, content: str, old=None) -> str:
         """
         Give a YAML key written with no value (`key:`, or in a flow mapping
         `{key:}` or `{key}`) the value `content`. One line goes after the
@@ -3954,8 +4871,14 @@ class Applier:
         `&anchor`, `!tag`) stays after the colon, as YAML writes it. An
         explicit key with no value (`? key`) gets a `: value` line below it,
         in the column of its `?`.
+
+        `old`, the value node of a block mapping pair that has one, is
+        replaced by `content` the same way: what the old value spans goes,
+        a comment after its last line stays on the key's line, and comment
+        lines between the key and the old value stay where they were.
         """
         src = self.parser.source_bytes
+        content = _yaml_value_text(content)
         lines = _content_lines(content)
         inline, below = content, []
         if pair.type == "block_mapping_pair" and (
@@ -3983,44 +4906,179 @@ class Applier:
             text = "\n" + " " * column + ":" + (f" {inline}" if inline else "")
             indent = " " * column + self._indent_unit("  ")
             text += "".join("\n" + line for line in self._reindent(below, indent))
-            self._write_bytes(src[:line_end] + text.encode("utf-8") + src[line_end:])
+            self._write_bytes(
+                src[:line_end] + text.encode("utf-8") + src[line_end:],
+                None,
+                line_end >= len(src.rstrip()),
+            )
             return "Update successful"
 
-        edits: list[tuple[int, str]] = []  # (offset, text to insert)
+        edits: list[
+            tuple[int, int, str]
+        ] = []  # (start, end, text replacing src[start:end])
+        indent = ""
         if below:
             line_start = src.rfind(b"\n", 0, pair.start_byte) + 1
             column = len(src[line_start : pair.start_byte].decode("utf-8"))
             indent = " " * column + self._indent_unit("  ")
-            line_end = src.find(b"\n", pair.end_byte)
+        if old is not None:
+            # A pair with a value has its `:` (the grammar needs it).
+            assert colon is not None
+            # A block value's node ends with its line break, and takes in the
+            # comment and blank lines that follow its last entry: they stay.
+            end = old.end_byte
+            while end > old.start_byte and src[end - 1 : end] == b"\n":
+                end -= 1
+            content_end = _yaml_content_end(old)
+            if content_end < end:
+                end = src.find(b"\n", content_end)
+                if end == -1:
+                    end = len(src)
+                while end > content_end and src[end - 1 : end] in (b" ", b"\t", b"\r"):
+                    end -= 1
+            line_end = src.find(b"\n", end)
             if line_end == -1:
                 line_end = len(src)
-            edits.append(
-                (
-                    line_end,
-                    "".join("\n" + line for line in self._reindent(below, indent)),
-                )
+            key_end = src.find(b"\n", colon.end_byte)
+            if key_end == -1:
+                key_end = len(src)
+            inline = inline.rstrip("\n")
+            # The old value's anchor and tag stay in front of the new one,
+            # unless it has its own, or is an alias.
+            props = " ".join(self._yaml_kept_properties(old, content))
+            if inline.lstrip()[:1] in ("&", "!", "*"):
+                props = ""
+            head = (
+                " " + " ".join(part for part in (props, inline) if part)
+                if props or inline
+                else ""
             )
-        if inline:
-            if colon is None:
-                edits.append((pair.end_byte, f": {inline}"))
-            elif src[colon.end_byte : colon.end_byte + 1] in (b" ", b"\t"):
-                # Keep the space after the colon; a comment after the value
-                # needs one before its `#`.
-                pos = colon.end_byte + 1
-                pad = (
-                    ""
-                    if src[pos : pos + 1] in (b"", b" ", b"\t", b"\n", b",", b"}", b"]")
-                    else " "
-                )
-                edits.append((pos, inline + pad))
+            if old.start_byte <= key_end and any(
+                c.type in ("anchor", "tag") for c in old.children
+            ):
+                # A comment after them, on the key's line, stays there.
+                note = next((c for c in old.children if "comment" in c.type), None)
+                if (
+                    note is not None
+                    and note.start_byte <= key_end
+                    and note.start_byte < _yaml_content_end(old)
+                ):
+                    head += " " + src[note.start_byte : note.end_byte].decode("utf-8")
+            tail = src[end:line_end].decode("utf-8")
+            # The node of a block value takes in a comment that ends its
+            # last line (`key: old # note`); one outside it is the tail.
+            last = old.descendant_for_byte_range(end - 1, end)
+            while last is not None and "comment" not in last.type:
+                last = last.parent
+            # A comment of the key's own line (`key: # note`, the value on
+            # the lines below) is the one that stays: a second one cannot join it.
+            key_comment = (
+                old.start_byte > key_end and b"#" in src[colon.end_byte : key_end]
+            )
+            if (
+                last is not None
+                and not key_comment
+                and last.end_byte == end
+                and last.start_byte > old.start_byte
+            ):
+                row_start = src.rfind(b"\n", 0, last.start_byte) + 1
+                if src[row_start : last.start_byte].strip():
+                    head += " " + src[last.start_byte : end].decode("utf-8")
+            body = "\n".join(self._reindent(below, indent))
+            if old.start_byte <= key_end:
+                # The old value starts on the key's line: all of it goes, a
+                # comment after it stays there.
+                edits.append((colon.end_byte, end, head))
+                if below:
+                    edits.append((line_end, line_end, "\n" + body))
             else:
-                edits.append((colon.end_byte, f" {inline}"))
+                first = src.rfind(b"\n", 0, old.start_byte) + 1
+                # Comment lines between the key and the old value stay where
+                # they are under a block mapping or sequence; before a
+                # scalar, they would turn into text (a block scalar's lines)
+                # or be lost, so they go above the key instead.
+                scalar = (
+                    not below
+                    or re.match(r"(?:[&!][^\s#]*[ \t]+)*[|>]", inline) is not None
+                )
+                if scalar:
+                    notes = [
+                        ln.strip()
+                        for ln in src[key_end + 1 : first].decode("utf-8").split("\n")
+                        if ln.strip()
+                    ]
+                    if notes:
+                        key_line = src.rfind(b"\n", 0, pair.start_byte) + 1
+                        key_col = len(src[key_line : pair.start_byte].decode("utf-8"))
+                        edits.append(
+                            (
+                                key_line,
+                                key_line,
+                                "".join(" " * key_col + ln + "\n" for ln in notes),
+                            )
+                        )
+                if below:
+                    # On later lines: its lines are replaced, a comment after
+                    # the last one moves up.
+                    edits.append(
+                        (
+                            colon.end_byte,
+                            colon.end_byte,
+                            head + (tail if tail.strip() else ""),
+                        )
+                    )
+                    if scalar:
+                        edits.append((key_end + 1, first, ""))
+                    edits.append((first, line_end, body))
+                else:
+                    # Removed first: at one offset, edits apply in list order.
+                    edits.append((key_end, line_end, ""))
+                    edits.append(
+                        (
+                            colon.end_byte,
+                            colon.end_byte,
+                            head + (tail if tail.strip() else ""),
+                        )
+                    )
+        else:
+            if below:
+                line_end = src.find(b"\n", pair.end_byte)
+                if line_end == -1:
+                    line_end = len(src)
+                edits.append(
+                    (
+                        line_end,
+                        line_end,
+                        "".join("\n" + line for line in self._reindent(below, indent)),
+                    )
+                )
+            if inline:
+                if colon is None:
+                    edits.append((pair.end_byte, pair.end_byte, f": {inline}"))
+                elif src[colon.end_byte : colon.end_byte + 1] in (b" ", b"\t"):
+                    # Keep the space after the colon; a comment after the value
+                    # needs one before its `#`.
+                    pos = colon.end_byte + 1
+                    pad = (
+                        ""
+                        if src[pos : pos + 1]
+                        in (b"", b" ", b"\t", b"\n", b",", b"}", b"]")
+                        else " "
+                    )
+                    edits.append((pos, pos, inline + pad))
+                else:
+                    edits.append((colon.end_byte, colon.end_byte, f" {inline}"))
         # Back to front; the sort is stable, so at one offset (`key:` at the
         # end of its line) the text after the colon ends up first.
         new_bytes = src
-        for pos, text in sorted(edits, key=lambda e: e[0], reverse=True):
-            new_bytes = new_bytes[:pos] + text.encode("utf-8") + new_bytes[pos:]
-        self._write_bytes(new_bytes)
+        for start, stop, text in sorted(edits, key=lambda e: e[0], reverse=True):
+            new_bytes = new_bytes[:start] + text.encode("utf-8") + new_bytes[stop:]
+        # A block scalar keeps its line break where the edit ends the file.
+        self._write_bytes(
+            new_bytes,
+            None,
+            max(stop for _start, stop, _text in edits) >= len(src.rstrip()),
+        )
         return "Update successful"
 
     def _yaml_key_source(self, key: str) -> str:
@@ -4101,6 +5159,8 @@ class Applier:
         root = self.parser.tree.root_node
         key_text = self._toml_key_source(key)
         inline = None
+        insert_line = 0
+        indent = ""
         if parent_target:
             table = self.parser.toml_table(root, parent_target)
             if table is None:
@@ -4150,7 +5210,7 @@ class Applier:
                 default_unit="  ",
             )
             return "Update successful"
-        new_line = f"{indent}{key_text} = {value}"
+        new_line = f"{indent}{key_text} = {self._indent_continuation(value, indent)}"
         self.lines = self.lines[:insert_line] + [new_line] + self.lines[insert_line:]
         return self._save()
 
@@ -4199,6 +5259,8 @@ class Applier:
         replace_value to change an existing value).
         """
         ext = self.parser.ext
+        if ext in _VALUE_EXTS:
+            value = _trim_breaks(value)
         if ext == ".json":
             return self._add_key_json(parent_target, key, value)
         if ext in (".yml", ".yaml"):
@@ -4491,6 +5553,8 @@ class Applier:
           - Python module-level list literals (target is the variable name)
         """
         ext = self.parser.ext
+        if ext in _VALUE_EXTS:
+            value = _trim_breaks(value)
         if ext == ".py":
             return self.append_to_list(target, value)
 
@@ -4537,7 +5601,15 @@ class Applier:
         last = items[-1]
         indent = self._get_indent(self.lines[last.start_point[0]])
         insert_line = last.end_point[0] + 1
-        value_lines = _content_lines(value) or [""]
+        # Leading line breaks would leave `-` alone on its line, with the
+        # value below it: `\n- x` would nest a sequence past the check below.
+        value_lines = _content_lines(value.replace("\r\n", "\n").lstrip("\n")) or [""]
+        if re.match(r"[ \t]*-(?:[ \t]|$)", value_lines[0]):
+            raise ApplierError(
+                "The value starts with '- ', which would write '- - ...': a nested sequence. "
+                "append_to_array adds the '- ' itself, so pass the item without its leading "
+                f"'- '. {self.filepath} was not modified."
+            )
         new_item_lines = [f"{indent}- {value_lines[0]}"]
         for cont in value_lines[1:]:
             new_item_lines.append(f"{indent}  {cont}")
@@ -6806,7 +7878,12 @@ class Applier:
         parses wins (_parsing_choice). After an exact snippet of several
         lines, which matched them at their file indentation, it goes in as
         written, but for indentation steps in spaces where the file indents
-        with tabs, which become tabs (_tabbed). The lines of new_snippet
+        with tabs, which become tabs (_tabbed); and when the match starts
+        its line, old_snippet's first line is indented and new_snippet's
+        first line is not, new_snippet is read as written at the match's
+        indentation (_carried_indent), its later lines keeping their
+        indentation relative to the first. A match that took its line's
+        break is followed by it still when new_snippet has none. The lines of new_snippet
         that go into a string of the file keep their text
         (_context_literals). An empty new_snippet deletes the match, with
         the lines it leaves without code (_deleted_span), and is refused
@@ -6821,9 +7898,23 @@ class Applier:
         else:
             given = new_snippet.replace("\r\n", "\n")
             extra = self._context_literals(start, end, given)
+            carried = (
+                self._carried_indent(start, end, old_snippet, given)
+                if shift is None
+                else ""
+            )
             if shift is not None:
                 text, other = self._matched_content(
                     given, shift, lead=True, extra=extra
+                )
+            elif carried:
+                unit = self._indent_unit("    ")
+                if "\t" not in carried and unit != "\t":
+                    # A space-indented file: a tab of the later lines is one
+                    # step of its indentation, not a tab among spaces.
+                    given = "\n".join(self._untabbed(given.split("\n"), unit, extra))
+                text, other = self._matched_content(
+                    given, ("", carried, carried), lead=True, extra=extra
                 )
             elif (
                 sum(1 for line in _content_lines(old_snippet) if line.strip(" \t")) == 1
@@ -6837,6 +7928,15 @@ class Applier:
                     "\n".join(self._tabbed(given.split("\n"), depth, extra=extra)),
                     None,
                 )
+            if source_bytes[start:end].endswith(b"\n") and not text.endswith("\n"):
+                # The match took its line's break and new_snippet has none:
+                # the break stays, or the next line would be glued on.
+                text += "\n"
+                other = (
+                    other + "\n"
+                    if other is not None and not other.endswith("\n")
+                    else other
+                )
             text = self._parsing_choice(
                 lambda t: source_bytes[:start] + t.encode("utf-8") + source_bytes[end:],
                 text,
@@ -6847,6 +7947,21 @@ class Applier:
             (start, end),
         )
         return "Update successful"
+
+    def _carried_indent(self, start, end, old_snippet, given):
+        """The indentation an exact match that starts its line took with it,
+        when new_snippet's first line has none: the new text then takes it."""
+        sb = self.parser.source_bytes
+        if sb.rfind(b"\n", 0, start) + 1 != start or self._in_fixed_literal(start):
+            return ""
+        first = old_snippet.replace("\r\n", "\n").split("\n")[0]
+        ind = self._get_indent(first)
+        if not ind or not first.strip(" \t"):
+            return ""
+        head = given.split("\n")[0]
+        if not head.strip(" \t") or self._get_indent(head):
+            return ""
+        return ind
 
     def _insert_in_body_bytes(
         self, body_node, anchor_snippet, new_snippet, place, target
@@ -8968,10 +10083,10 @@ class Applier:
             return None
         indent = self._own_line_indent([last], "")
         after = [c for c in params.children if c.start_byte >= last.end_byte]
-        comma = after[0] if after and after[0].type == "," else None
+        comma, rest = self._entry_comma(after)
         end = (comma or last).end_byte
         row = (comma or last).end_point[0]
-        for c in after[1 if comma else 0 :]:
+        for c in rest:
             if "comment" not in c.type or c.start_point[0] != row:
                 break
             end = c.end_byte
@@ -11046,7 +12161,10 @@ class Applier:
             to the first `-` column.
         """
         start_line = seq_node.start_point[0]
-        end_line = seq_node.end_point[0] + 1
+        # Not the comment and blank lines that follow its last item.
+        end_line = (
+            self.parser.source_bytes.count(b"\n", 0, _yaml_content_end(seq_node)) + 1
+        )
         target_indent = " " * seq_node.start_point[1]
 
         lines = _content_lines(content)
@@ -11071,5 +12189,69 @@ class Applier:
             else:
                 reindented.append(target_indent + ln[min_indent:])
 
-        self.lines = self.lines[:start_line] + reindented + self.lines[end_line:]
-        return self._save()
+        # A `|+` item's blank lines at the end of the file are its value, and
+        # so would be those of the file that come after it.
+        keep = _trailing_blank_lines(reindented)
+        rest = self.lines[end_line:]
+        at_end = not any(line.strip() for line in rest)
+        if keep and at_end:
+            rest = []
+        self.lines = self.lines[:start_line] + reindented + rest
+        # A block scalar keeps its line break where it ends the file.
+        return self._save(keep, at_end)
+
+    def _untabbed(self, lines: list[str], unit: str, extra=None) -> list[str]:
+        """`lines` of caller content with each tab of a line's indentation
+        written as `unit`, one indentation step of a file indented with spaces
+        (the opposite of _tabbed). The lines that start inside a multi-line
+        string literal (_literal_rows), and `extra` those that start inside a
+        string of the file (_context_literals), keep their text."""
+        literal = {
+            i for rows, _ in self._literal_rows(lines) + (extra or []) for i in rows
+        }
+        result = []
+        for i, line in enumerate(lines):
+            code = line.lstrip(" \t")
+            ws = line[: len(line) - len(code)]
+            if i in literal or not code or "\t" not in ws:
+                result.append(line)
+            else:
+                result.append(ws.replace("\t", unit) + code)
+        return result
+
+    def _entry_comma(
+        self, after: list[Node | _MaskedComma]
+    ) -> tuple[Node | _MaskedComma | None, list[Node | _MaskedComma]]:
+        """The `,` that follows an entry, from `after`, the nodes after it in
+        its container: the first of them that is no comment (a comment may sit
+        between an entry and its comma, `1 /* c */,`), if it is a comma, and
+        the nodes after that comma (all of `after` when there is none)."""
+        for i, c in enumerate(after):
+            if "comment" not in c.type:
+                return (c, after[i + 1 :]) if c.type == "," else (None, after)
+        return None, after
+
+    def _check_toml_spec(self, new_source: str) -> None:
+        """Raise ApplierError if new_source is not TOML 1.0 although the
+        current file is, as the standard library's parser (Python 3.11+) reads
+        it. tree-sitter-toml takes what the specification does not allow, such
+        as a line break inside an inline table (a value on several lines goes
+        into one as `{ a = {\\n b = 1\\n} }`): the result would be a file that
+        other tools refuse. A file that is not valid already is not guarded."""
+        try:
+            import tomllib
+        except ImportError:
+            return
+        try:
+            tomllib.loads(self.parser.source_code)
+        except (tomllib.TOMLDecodeError, ValueError):
+            return
+        try:
+            tomllib.loads(new_source)
+        except (tomllib.TOMLDecodeError, ValueError) as e:
+            raise ApplierError(
+                f"Edit refused: the result would not be valid TOML ({e}), which the file is. "
+                f"{self.filepath} was not modified. (TOML 1.0 allows no line break inside an "
+                "inline table, except within an array or a multi-line string in it: write the "
+                "value on one line.)"
+            ) from e

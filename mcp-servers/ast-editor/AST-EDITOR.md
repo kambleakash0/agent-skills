@@ -28,7 +28,7 @@ When editing `.py`, `.js`, `.ts`, `.c`, `.cpp`, `.rb`, `.go`, `.java`, `.json`, 
 4. **Removing content:**
    - Function, class or method: `delete_symbol` (its leading doc comment goes too unless `include_leading_comments=False`).
    - Lines in a body: `delete_in_body(target, snippet)`.
-   - Others: `remove_parameter`, `remove_import` (whole line), `remove_import_name` (one name), `edit_leading_comment(op="remove")`, `delete_key`, `remove_from_array`.
+   - Others: `remove_parameter`, `remove_import` (whole statement), `remove_import_name` (one name), `edit_leading_comment(op="remove")`, `delete_key`, `remove_from_array`.
 
 **Anti-patterns to avoid:**
 
