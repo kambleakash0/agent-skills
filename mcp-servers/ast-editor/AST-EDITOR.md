@@ -14,7 +14,7 @@ When editing `.py`, `.js`, `.ts`, `.c`, `.cpp`, `.rb`, `.go`, `.java`, `.json`, 
    - In a class: `add_method` (after the last member) or `add_field` (before the first).
    - In a function body: `insert_in_body(at="top"|"bottom")`, or `insert_in_body(after=...)` / `insert_in_body(before=...)` next to an existing snippet.
    - Next to a symbol: `insert_sibling(position="before"|"after")`.
-   - Imports: `add_import` (a whole line, into its group, at its sorted place) or `add_import_name` (one name into an existing `from X import ...` or `import { a } from "mod"`).
+   - Imports: `add_import` (a whole line, into its group, at its sorted place) or `add_import_name` (one name into an existing `from X import ...`, `import { a } from "mod"` or `export { a } from "mod"`).
    - Parameters: `add_parameter` (`position="end"` or `"start"`).
    - Leading comment: `edit_leading_comment(op="add", comment=...)`.
    - Python docstring: `replace_docstring`, the string with its quotes (`'"""Summary."""'`); `target=""` is the module.

@@ -1095,11 +1095,13 @@ def list_symbols(file_path: FilePath) -> str:
 def add_import_name(file_path: FilePath, module: ImportModule, name: ImportName) -> str:
     """
     Add a name to an existing `from <module> import ...` (Python) or
-    `import { ... } from "<module>"` (JS/TS) statement; a name already
-    there is left as is. It goes at its sorted place when the names are
-    sorted (plainly or as isort and ruff sort them), else at the end, in the
-    list's layout: names one per line give it a line of its own, an inline
-    list stays inline. Refused when the file has no such import.
+    `import { ... } from "<module>"` or `export { ... } from "<module>"`
+    (JS/TS) statement; a name already there is left as is. It goes at its
+    sorted place when the names are sorted (plainly or as isort and ruff
+    sort them), else at the end, in the list's layout: names one per line
+    give it a line of its own, an inline list stays inline. Refused when
+    the file has no such import. An import wins over a re-export of the
+    same module.
 
     Use this when: the module is already imported with named imports.
     Don't use this when: there is no such import yet, or for a default or
@@ -1132,11 +1134,11 @@ def remove_import_name(
 ) -> str:
     """
     Remove one name from a `from <module> import ...` (Python) or `import
-    { ... } from "<module>"` (JS/TS) statement. A name on a line of its own
-    goes with that line and its comment. Removing the only name removes the
-    statement, but is refused when a default import would be left with
-    empty braces (`import D, { a } from "m"`): use remove_import, then
-    add_import.
+    { ... } from "<module>"` or `export { ... } from "<module>"` (JS/TS)
+    statement. A name on a line of its own goes with that line and its
+    comment. Removing the only name removes the statement, but is refused
+    when a default import would be left with empty braces (`import D, { a }
+    from "m"`): use remove_import, then add_import.
 
     Use this when: dropping one name from a multi-name import.
     Don't use this when: removing the whole import line (remove_import).
@@ -1478,7 +1480,7 @@ def read_symbol(
 def read_imports(file_path: FilePath) -> str:
     """
     Return the import statements of a source file (imports, includes, Ruby
-    requires), without reading the rest. Read-only.
+    requires, JS/TS re-exports), without reading the rest. Read-only.
 
     Use this when: checking a file's dependencies, as before add_import.
     Don't use this when: changing imports (add_import, remove_import).

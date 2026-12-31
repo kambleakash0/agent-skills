@@ -3475,6 +3475,14 @@ class Applier:
             if line.strip() == stripped:
                 return "Import already exists -- no change made"
 
+        placed = self._reexport_place(import_text)
+        if placed is not None:
+            insert_line = self._import_line(*placed)
+            self.lines = (
+                self.lines[:insert_line] + [import_text] + self.lines[insert_line:]
+            )
+            return self._save()
+
         groups = self._import_groups(self._top_level_nodes(), self._is_import)
         if groups:
             insert_line = self._import_line(*self._import_place(groups, import_text))
@@ -3519,6 +3527,41 @@ class Applier:
             before + ([""] if before else []) + [import_text] + [""] * gap + rest
         )
         return self._save()
+
+    def _reexport_place(self, import_text: str) -> tuple[list[Node], int] | None:
+        """For add_import of a JS/TS re-export (`export { a } from "x";`,
+        `export * from "x";`): the file's re-exports (top-level `export ...
+        from` statements) and the index in them where it goes, at its
+        sorted place when they are sorted by their module paths
+        (_sorted_index), else after the last one. None when the text is
+        not one re-export or the file has none: it goes where an import
+        goes."""
+        if self.parser.ext not in _JS_EXTS or not import_text.lstrip().startswith(
+            "export"
+        ):
+            return None
+        data = (import_text.strip() + "\n").encode("utf-8")
+        root = self.parser.parse(data).root_node
+        nodes = [c for c in root.named_children if "comment" not in c.type]
+        if (
+            len(nodes) != 1
+            or nodes[0].type != "export_statement"
+            or first_syntax_error(root) is not None
+        ):
+            return None
+        source = nodes[0].child_by_field_name("source")
+        if source is None:
+            return None
+        path = _unquote(data[source.start_byte : source.end_byte].decode("utf-8"))
+        reexports = [
+            c
+            for c in self.parser.tree.root_node.named_children
+            if c.type == "export_statement" and self._js_source(c) is not None
+        ]
+        if not reexports:
+            return None
+        index = _sorted_index([(self._js_source(c),) for c in reexports], (path,))
+        return reexports, len(reexports) if index is None else index
 
     def _future_after_code(self, import_text: str, row: int) -> bool:
         """Whether a Python `from __future__` import written on line `row`
@@ -9972,14 +10015,18 @@ class Applier:
         return "Update successful"
 
     def _add_import_name_js(self, module: str, name: str) -> str:
-        stmt, named_imports, specs = self._find_js_named_import(module)
-        if stmt is None:
+        stmt, named_imports, specs = self._find_js_named_import(module, name)
+        if stmt is None or named_imports is None:
+            star = self._find_js_star_reexport(module)
+            if star is not None:
+                raise ApplierError(self._js_star_refusal(star, module, name, True))
             raise ApplierError(
-                f"Named import from '{module}' not found in {self.filepath}"
+                f"Named import or re-export from '{module}' not found in {self.filepath}"
             )
         if not specs:
+            what = "re-export" if named_imports.type == "export_clause" else "import"
             raise ApplierError(
-                "Cannot add to an empty named import list -- use add_import instead"
+                f"Cannot add to an empty named {what} list -- use add_import instead"
             )
 
         # Dedupe against existing specifier names (not aliases)
@@ -10012,7 +10059,8 @@ class Applier:
         def imported(node, data: bytes) -> str:
             inner = (
                 node.child_by_field_name("name")
-                if node.type in ("aliased_import", "import_specifier")
+                if node.type
+                in ("aliased_import", "import_specifier", "export_specifier")
                 else None
             )
             node = node if inner is None else inner
@@ -10044,34 +10092,93 @@ class Applier:
         index = _sorted_index([keys(imported(node, src)) for node in names], keys(text))
         return len(names) if index is None else index
 
-    def _find_js_named_import(self, module: str):
-        """For JS/TS: find `import { ... } from "module"` matching the module.
-        Returns (import_statement_node, named_imports_node, list of import_specifier nodes)
-        or (None, None, []) if no match."""
+    def _find_js_named_import(self, module: str, name: str | None = None):
+        """For JS/TS: find `import { ... } from "module"` matching the module,
+        else `export { ... } from "module"`. A module can have several of
+        them (`export type { A } from "m"; export { b } from "m"`): the one
+        that lists `name` is the match, else the first that is not
+        type-only (a value does not belong in `import type { ... }`), else
+        the first. Returns (statement node, its named_imports or
+        export_clause node, list of its import_specifier or
+        export_specifier nodes) or (None, None, []) if no match."""
+        imports: list[tuple[Node, Node, list[Node]]] = []
+        reexports: list[tuple[Node, Node, list[Node]]] = []
         for child in self.parser.tree.root_node.named_children:
-            if child.type != "import_statement":
+            if child.type == "import_statement":
+                if self._js_source(child) != module:
+                    continue
+                # named_imports sits inside import_clause
+                clause = self._find_js_named_imports_clause(child)
+                kind = "import_specifier"
+                group = imports
+            elif child.type == "export_statement":
+                if self._js_source(child) != module:
+                    continue
+                clause = next(
+                    (c for c in child.named_children if c.type == "export_clause"),
+                    None,
+                )
+                kind = "export_specifier"
+                group = reexports
+            else:
                 continue
-            # Find source string (direct child of import_statement)
-            source_text = None
-            for c in child.named_children:
-                if c.type == "string":
-                    text = self.parser.node_text(c).strip()
-                    # Strip surrounding quotes (single/double/backtick)
-                    if len(text) >= 2 and text[0] in "\"'`" and text[-1] in "\"'`":
-                        text = text[1:-1]
-                    source_text = text
-                    break
-            if source_text != module:
+            if clause is None:
                 continue
-            # Find named_imports node (typically inside import_clause)
-            named_imports = self._find_js_named_imports_clause(child)
-            if named_imports is None:
-                continue
-            specs = [
-                c for c in named_imports.named_children if c.type == "import_specifier"
-            ]
-            return child, named_imports, specs
-        return None, None, []
+            specs = [c for c in clause.named_children if c.type == kind]
+            group.append((child, clause, specs))
+        # An import of the module wins over a re-export of it.
+        found = imports or reexports
+        if not found:
+            return None, None, []
+        for match in found:
+            for spec in match[2]:
+                name_node = spec.child_by_field_name("name")
+                if name_node is not None and self.parser.node_text(name_node) == name:
+                    return match
+        for match in found:
+            if not any(c.type == "type" for c in match[0].children):
+                return match
+        return found[0]
+
+    def _js_source(self, stmt) -> str | None:
+        """The module an `export ... from "module"` statement names, without
+        its quotes, or None when it has no source."""
+        source = stmt.child_by_field_name("source")
+        if source is None:
+            return None
+        return _unquote(self.parser.node_text(source).strip())
+
+    def _find_js_star_reexport(self, module: str):
+        """The first `export * from "module"` or `export * as ns from
+        "module"` statement of the file, which lists no names, or None."""
+        for child in self.parser.tree.root_node.named_children:
+            if (
+                child.type == "export_statement"
+                and self._js_source(child) == module
+                and not any(c.type == "export_clause" for c in child.named_children)
+            ):
+                return child
+        return None
+
+    def _js_star_refusal(self, stmt, module: str, name: str, adding: bool) -> str:
+        """The message for add_import_name or remove_import_name on a module
+        that `export *` re-exports, which lists no names."""
+        src = self.parser.source_bytes
+        from_token = next(c for c in stmt.children if c.type == "from")
+        form = _squeeze_space(
+            src[stmt.start_byte : from_token.end_byte].decode("utf-8")
+        )
+        if adding:
+            return (
+                f"'{module}' is re-exported with `{form}`, which lists no names; "
+                f'add a named re-export with add_import("export {{ {name} }} '
+                f"from '{module}';\")"
+            )
+        line = _squeeze_space(self.parser.node_text(stmt))
+        return (
+            f"'{module}' is re-exported with `{form}`, which lists no names to "
+            f'remove; remove the whole line with remove_import("{line}")'
+        )
 
     def _find_js_named_imports_clause(self, import_stmt):
         """Locate the named_imports node anywhere inside an import_statement."""
@@ -10144,12 +10251,16 @@ class Applier:
         return "Update successful"
 
     def _remove_import_name_js(self, module: str, name: str) -> str:
-        stmt, named_imports, specs = self._find_js_named_import(module)
+        stmt, named_imports, specs = self._find_js_named_import(module, name)
         if stmt is None or named_imports is None:
+            star = self._find_js_star_reexport(module)
+            if star is not None:
+                raise ApplierError(self._js_star_refusal(star, module, name, False))
             raise ApplierError(
-                f"Named import from '{module}' not found in {self.filepath}"
+                f"Named import or re-export from '{module}' not found in {self.filepath}"
             )
 
+        reexport = named_imports.type == "export_clause"
         idx = None
         for i, spec in enumerate(specs):
             name_node = spec.child_by_field_name("name")
@@ -10157,26 +10268,26 @@ class Applier:
                 idx = i
                 break
         if idx is None:
+            what = "re-export" if reexport else "import"
             raise ApplierError(
-                f"Name '{name}' not found in named import from '{module}'"
+                f"Name '{name}' not found in named {what} from '{module}'"
             )
 
         # If removing the only named import, and there are no other bindings
         # (default / namespace imports) on the same statement, remove the whole
         # statement. Otherwise removing the last named import would leave a
-        # mixed `import Default, {} from "mod"` fragment that's invalid.
+        # mixed `import Default, {} from "mod"` fragment that's invalid. A
+        # re-export binds nothing: its `type` and source are no bindings.
         if len(specs) == 1:
             import_clause = named_imports.parent
             siblings = (
                 [c for c in import_clause.named_children if c.type != "named_imports"]
-                if import_clause
+                if import_clause and not reexport
                 else []
             )
             if not siblings:
-                start_line = stmt.start_point[0]
-                end_line = stmt.end_point[0] + 1
-                self.lines = self.lines[:start_line] + self.lines[end_line:]
-                return self._save()
+                # Its lines go when it has them to itself; else only it.
+                return self._delete_import(stmt)
             raise ApplierError(
                 f'Removing the last name from `import Default, {{ {name} }} from "{module}"` '
                 "would leave an invalid empty braces fragment. Use `remove_import` to remove the whole "
@@ -11554,7 +11665,8 @@ class Applier:
 
     def read_imports(self) -> str:
         """
-        Return all import statements in the file as a multi-line string. Read-only.
+        Return all import statements in the file as a multi-line string, a
+        JS/TS re-export (`export ... from "x"`) among them. Read-only.
         """
         valid_types = self._import_node_types()
         if not valid_types:
@@ -11562,7 +11674,14 @@ class Applier:
 
         import_lines = []
         for child in self.parser.tree.root_node.named_children:
-            if child.type not in valid_types:
+            # A JS/TS re-export `export ... from "x"` is listed with the
+            # imports (it is no import for the other tools, see _is_import).
+            reexport = (
+                self.parser.ext in _JS_EXTS
+                and child.type == "export_statement"
+                and child.child_by_field_name("source") is not None
+            )
+            if child.type not in valid_types and not reexport:
                 continue
             if (
                 self.parser.ext in (".rb",)

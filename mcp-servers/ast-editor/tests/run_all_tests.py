@@ -5266,6 +5266,549 @@ def test_feedback_expression_bodies():
     )
 
 
+def test_feedback_reexports():
+    print("\n═══ JS/TS re-exports `export { ... } from` in the import tools ═══")
+
+    def add(module, name):
+        return lambda a: a.add_import_name(module, name)
+
+    def remove(module, name):
+        return lambda a: a.remove_import_name(module, name)
+
+    def add_line(text):
+        return lambda a: a.add_import(text)
+
+    multi = "export {\n  m,\n  n,\n} from './multi';\n"
+    # (label, file name, source, action, expected file text)
+    cases = [
+        (
+            "add_import_name: sorted one-line list",
+            "r.ts",
+            "export { a, c } from './x';\n",
+            add("./x", "b"),
+            "export { a, b, c } from './x';\n",
+        ),
+        (
+            "add_import_name: sorted list, name goes last",
+            "r.ts",
+            "export { a, b } from './x';\n",
+            add("./x", "c"),
+            "export { a, b, c } from './x';\n",
+        ),
+        (
+            "add_import_name: unsorted list, name goes last",
+            "r.ts",
+            "export { b, a } from './x';\n",
+            add("./x", "c"),
+            "export { b, a, c } from './x';\n",
+        ),
+        (
+            "add_import_name: .js file",
+            "r.js",
+            "export { a, c } from './x';\n",
+            add("./x", "b"),
+            "export { a, b, c } from './x';\n",
+        ),
+        (
+            "add_import_name: .mts file",
+            "r.mts",
+            "export { a, c } from './x';\n",
+            add("./x", "b"),
+            "export { a, b, c } from './x';\n",
+        ),
+        (
+            "add_import_name: double-quoted module",
+            "r.ts",
+            'export { a } from "./x";\n',
+            add("./x", "b"),
+            'export { a, b } from "./x";\n',
+        ),
+        (
+            "add_import_name: one name per line, at the end",
+            "r.ts",
+            multi,
+            add("./multi", "o"),
+            "export {\n  m,\n  n,\n  o,\n} from './multi';\n",
+        ),
+        (
+            "add_import_name: one name per line, at its sorted place",
+            "r.ts",
+            multi,
+            add("./multi", "a"),
+            "export {\n  a,\n  m,\n  n,\n} from './multi';\n",
+        ),
+        (
+            "add_import_name: one name per line without a trailing comma",
+            "r.ts",
+            "export {\n  m,\n  n\n} from './multi';\n",
+            add("./multi", "o"),
+            "export {\n  m,\n  n,\n  o\n} from './multi';\n",
+        ),
+        (
+            "add_import_name: export type",
+            "r.ts",
+            "export type { T } from './t';\n",
+            add("./t", "U"),
+            "export type { T, U } from './t';\n",
+        ),
+        (
+            "add_import_name: aliased entry sorts by its original name",
+            "r.ts",
+            "export { a as z, c } from './x';\n",
+            add("./x", "b"),
+            "export { a as z, b, c } from './x';\n",
+        ),
+        (
+            "add_import_name: names sorted by alias only are not sorted",
+            "r.ts",
+            "export { b as a, a as c } from './x';\n",
+            add("./x", "bb"),
+            "export { b as a, a as c, bb } from './x';\n",
+        ),
+        (
+            "add_import_name: the same on an import (unchanged)",
+            "r.ts",
+            "import { b as a, a as c } from './x';\n",
+            add("./x", "bb"),
+            "import { b as a, a as c, bb } from './x';\n",
+        ),
+        (
+            "add_import_name: a name already there is left as is",
+            "r.ts",
+            "export { a as z, b } from './x';\n",
+            add("./x", "a"),
+            "export { a as z, b } from './x';\n",
+        ),
+        (
+            "add_import_name: among other statements of a barrel",
+            "r.ts",
+            (
+                "import { x } from './x';\nexport * from './star';\n"
+                "export { a, b } from './brain-repo';\nexport { local1 };\n"
+            ),
+            add("./brain-repo", "c"),
+            (
+                "import { x } from './x';\nexport * from './star';\n"
+                "export { a, b, c } from './brain-repo';\nexport { local1 };\n"
+            ),
+        ),
+        (
+            "add_import_name: the import is used when the module is both",
+            "r.ts",
+            "import { a } from './x';\nexport { a, b } from './x';\n",
+            add("./x", "c"),
+            "import { a, c } from './x';\nexport { a, b } from './x';\n",
+        ),
+        (
+            "add_import_name: the re-export when the import has no braces",
+            "r.ts",
+            "import D from './x';\nexport { a } from './x';\n",
+            add("./x", "b"),
+            "import D from './x';\nexport { a, b } from './x';\n",
+        ),
+        (
+            "add_import_name: CRLF, one name per line",
+            "r.ts",
+            multi,
+            add("./multi", "o"),
+            "export {\n  m,\n  n,\n  o,\n} from './multi';\n",
+        ),
+        (
+            "remove_import_name: first name of a one-line list",
+            "r.ts",
+            "export { a, b, c } from './x';\n",
+            remove("./x", "a"),
+            "export { b, c } from './x';\n",
+        ),
+        (
+            "remove_import_name: middle name of a one-line list",
+            "r.ts",
+            "export { a, b, c } from './x';\n",
+            remove("./x", "b"),
+            "export { a, c } from './x';\n",
+        ),
+        (
+            "remove_import_name: aliased entry by its original name",
+            "r.js",
+            "export { a as z, c } from './x';\n",
+            remove("./x", "a"),
+            "export { c } from './x';\n",
+        ),
+        (
+            "remove_import_name: export type",
+            "r.mts",
+            "export type { T, U } from './t';\n",
+            remove("./t", "T"),
+            "export type { U } from './t';\n",
+        ),
+        (
+            "remove_import_name: a name on a line of its own goes with its comment",
+            "r.ts",
+            "export {\n  m, // first\n  n,\n} from './multi';\n",
+            remove("./multi", "m"),
+            "export {\n  n,\n} from './multi';\n",
+        ),
+        (
+            "remove_import_name: the only name removes the statement",
+            "r.ts",
+            "export { only } from './only';\nexport { local1 };\n",
+            remove("./only", "only"),
+            "export { local1 };\n",
+        ),
+        (
+            "remove_import_name: the only name of an export type",
+            "r.ts",
+            "export type { T } from './t'; // types\nconst k = 1;\n",
+            remove("./t", "T"),
+            "const k = 1;\n",
+        ),
+        (
+            "remove_import_name: the only name of a multi-line statement",
+            "r.ts",
+            "const a = 1;\nexport {\n  m,\n} from './multi';\nconst b = 2;\n",
+            remove("./multi", "m"),
+            "const a = 1;\nconst b = 2;\n",
+        ),
+        (
+            "remove_import_name: the import is used when the module is both",
+            "r.ts",
+            "import { a, b } from './x';\nexport { a, c } from './x';\n",
+            remove("./x", "a"),
+            "import { b } from './x';\nexport { a, c } from './x';\n",
+        ),
+        (
+            "remove_import_name: CRLF",
+            "r.ts",
+            "export {\n  m,\n  n,\n} from './multi';\n",
+            remove("./multi", "m"),
+            "export {\n  n,\n} from './multi';\n",
+        ),
+        (
+            "add_import: a re-export goes after the last re-export, sorted",
+            "r.ts",
+            (
+                "import { x } from './x';\n\nexport { a } from './a';\n"
+                "export { c } from './c';\nexport { local1 };\n"
+            ),
+            add_line("export { b } from './b';"),
+            (
+                "import { x } from './x';\n\nexport { a } from './a';\n"
+                "export { b } from './b';\nexport { c } from './c';\nexport { local1 };\n"
+            ),
+        ),
+        (
+            "add_import: a re-export sorts last",
+            "r.ts",
+            (
+                "import { x } from './x';\n\nexport { a } from './a';\n"
+                "export { c } from './c';\nexport { local1 };\n"
+            ),
+            add_line("export * from './z';"),
+            (
+                "import { x } from './x';\n\nexport { a } from './a';\n"
+                "export { c } from './c';\nexport * from './z';\nexport { local1 };\n"
+            ),
+        ),
+        (
+            "add_import: a re-export sorts first",
+            "r.ts",
+            "import { x } from './x';\n\nexport { a } from './a';\nexport { c } from './c';\n",
+            add_line("export * as ns from './0';"),
+            (
+                "import { x } from './x';\n\nexport * as ns from './0';\n"
+                "export { a } from './a';\nexport { c } from './c';\n"
+            ),
+        ),
+        (
+            "add_import: unsorted re-exports, the new one goes last",
+            "r.ts",
+            (
+                "import { x } from './x';\n\nexport { c } from './c';\n"
+                "export { a } from './a';\nexport { local1 };\n"
+            ),
+            add_line("export { b } from './b';"),
+            (
+                "import { x } from './x';\n\nexport { c } from './c';\n"
+                "export { a } from './a';\nexport { b } from './b';\nexport { local1 };\n"
+            ),
+        ),
+        (
+            "add_import: after a multi-line re-export",
+            "r.ts",
+            multi + "export const k = 1;\n",
+            add_line("export type { T } from './z';"),
+            multi + "export type { T } from './z';\nexport const k = 1;\n",
+        ),
+        (
+            "add_import: re-exports in a pure barrel",
+            "index.ts",
+            "export * from './a';\nexport * from './c';\n",
+            add_line("export * from './b';"),
+            "export * from './a';\nexport * from './b';\nexport * from './c';\n",
+        ),
+        (
+            "add_import: a re-export in a file without re-exports (unchanged)",
+            "r.ts",
+            "import { x } from './x';\n\nconst k = 1;\n",
+            add_line("export { z } from './zz';"),
+            "import { x } from './x';\nexport { z } from './zz';\n\nconst k = 1;\n",
+        ),
+        (
+            "add_import: a plain import in a file with re-exports (unchanged)",
+            "r.ts",
+            "import { x } from './x';\n\nexport { a } from './a';\n",
+            add_line("import { y } from './y';"),
+            "import { x } from './x';\nimport { y } from './y';\n\nexport { a } from './a';\n",
+        ),
+        (
+            "add_import: an exact duplicate re-export is skipped",
+            "r.ts",
+            "export { a } from './a';\nexport { c } from './c';\n",
+            add_line("export { a } from './a';"),
+            "export { a } from './a';\nexport { c } from './c';\n",
+        ),
+        (
+            "add_import: a local export goes where it went (unchanged)",
+            "r.ts",
+            "import { x } from './x';\n\nexport { a } from './a';\n",
+            add_line("export { local1 };"),
+            "import { x } from './x';\nexport { local1 };\n\nexport { a } from './a';\n",
+        ),
+        (
+            "remove_import: a one-line re-export",
+            "r.ts",
+            "export { a, b } from './x';\nexport { c };\n",
+            lambda a: a.remove_import("export { a, b } from './x';"),
+            "export { c };\n",
+        ),
+        (
+            "remove_import: a multi-line re-export",
+            "r.ts",
+            multi + "export { c };\n",
+            lambda a: a.remove_import(multi.rstrip("\n")),
+            "export { c };\n",
+        ),
+        (
+            "remove_import: export *",
+            "r.ts",
+            "export * from './star';\nexport { c };\n",
+            lambda a: a.remove_import("export * from './star';"),
+            "export { c };\n",
+        ),
+    ]
+    for label, name, source, action, expected in cases:
+        crlf = "CRLF" in label
+        result = _edit_result(name, source, action, "\r\n" if crlf else "\n")
+        _exact(label, result.replace("\r\n", "\n"), expected)
+        if crlf:
+            check(
+                f"{label}: line endings kept",
+                "ok" if result.count("\r\n") == result.count("\n") else "mixed",
+                "ok",
+            )
+    # add_import in a CRLF file.
+    _exact(
+        "add_import: a re-export in a CRLF file",
+        _edit_result(
+            "r.ts",
+            "export { a } from './a';\nexport { c } from './c';\n",
+            add_line("export { b } from './b';"),
+            "\r\n",
+        ),
+        "export { a } from './a';\r\nexport { b } from './b';\r\nexport { c } from './c';\r\n",
+    )
+
+    # Refusals: `export *` lists no names, and the generic not-found wording.
+    star = "export * from './star';\nexport * as ns from './ns';\n"
+    star_add = (
+        "is re-exported with `{form}`, which lists no names; add a named re-export "
+        "with add_import(\"export {{ b }} from '{module}';\")"
+    )
+    star_remove = (
+        "is re-exported with `{form}`, which lists no names to remove; remove the "
+        'whole line with remove_import("{line}")'
+    )
+    for module, form, line in (
+        ("./star", "export * from", "export * from './star';"),
+        ("./ns", "export * as ns from", "export * as ns from './ns';"),
+    ):
+        _refused(
+            f"add_import_name: {form} lists no names",
+            _edit_result("r.ts", star, add(module, "b")),
+            f"'{module}' " + star_add.format(form=form, module=module),
+        )
+        _refused(
+            f"remove_import_name: {form} lists no names",
+            _edit_result("r.ts", star, remove(module, "b")),
+            f"'{module}' " + star_remove.format(form=form, line=line),
+        )
+    for label, tool in (("add", add), ("remove", remove)):
+        _refused(
+            f"{label}_import_name: module not in the file",
+            _edit_result("r.ts", "export { a } from './x';\n", tool("./nope", "a")),
+            "Named import or re-export from './nope' not found in ",
+        )
+        _refused(
+            f"{label}_import_name: a local export is no re-export",
+            _edit_result("r.ts", "const a = 1;\nexport { a };\n", tool("./x", "a")),
+            "Named import or re-export from './x' not found in ",
+        )
+    _refused(
+        "remove_import_name: name not in a re-export",
+        _edit_result("r.ts", "export { a } from './x';\n", remove("./x", "q")),
+        "Name 'q' not found in named re-export from './x'",
+    )
+    _refused(
+        "remove_import_name: name not in an import (unchanged)",
+        _edit_result("r.ts", "import { a } from './x';\n", remove("./x", "q")),
+        "Name 'q' not found in named import from './x'",
+    )
+    _refused(
+        "remove_import_name: the import is used when the module is both",
+        _edit_result(
+            "r.ts",
+            "import { a } from './x';\nexport { a, b } from './x';\n",
+            remove("./x", "b"),
+        ),
+        "Name 'b' not found in named import from './x'",
+    )
+    # A module in two statements (`export type { A }` and `export { b }`):
+    # the name is found in whichever holds it, and a value is not added to
+    # the type-only one.
+    split = "export type { A } from './m';\nexport { b } from './m';\n"
+    for label, source, action, expected in (
+        (
+            "remove: a name of the second statement",
+            split,
+            remove("./m", "b"),
+            "export type { A } from './m';\n",
+        ),
+        (
+            "remove: a name of the first statement",
+            split,
+            remove("./m", "A"),
+            "export { b } from './m';\n",
+        ),
+        (
+            "add: a value of the second statement is present",
+            split,
+            add("./m", "b"),
+            split,
+        ),
+        (
+            "add: a type of the first statement is present",
+            split,
+            add("./m", "A"),
+            split,
+        ),
+        (
+            "add: a new name goes to the statement that is not type-only",
+            split,
+            add("./m", "c"),
+            "export type { A } from './m';\nexport { b, c } from './m';\n",
+        ),
+        (
+            "add: a name of the second of two value statements is present",
+            "export { a } from './m';\nexport { b } from './m';\n",
+            add("./m", "b"),
+            "export { a } from './m';\nexport { b } from './m';\n",
+        ),
+        (
+            "remove: a name of the second of two value statements",
+            "export { a } from './m';\nexport { b } from './m';\n",
+            remove("./m", "b"),
+            "export { a } from './m';\n",
+        ),
+        (
+            "add: a new name goes to the import that is not type-only",
+            "import type { A } from './m';\nimport { b } from './m';\n",
+            add("./m", "c"),
+            "import type { A } from './m';\nimport { b, c } from './m';\n",
+        ),
+        (
+            "remove: a name of the second of two imports",
+            "import type { A } from './m';\nimport { b } from './m';\n",
+            remove("./m", "b"),
+            "import type { A } from './m';\n",
+        ),
+        (
+            "remove: the only name leaves the statement after it on its line",
+            "export { a } from './m'; export { b } from './n';\n",
+            remove("./m", "a"),
+            "export { b } from './n';\n",
+        ),
+        (
+            "remove: the only name leaves the code around it on its line",
+            "const k = 1; export { a } from './m'; const j = 2;\n",
+            remove("./m", "a"),
+            "const k = 1; const j = 2;\n",
+        ),
+        (
+            "remove: the only name of an import leaves the import after it",
+            "import { a } from './m'; import { b } from './n';\n",
+            remove("./m", "a"),
+            "import { b } from './n';\n",
+        ),
+        (
+            "remove: the only name goes with its line and comment",
+            "export { a } from './m'; // why\nexport { b } from './n';\n",
+            remove("./m", "a"),
+            "export { b } from './n';\n",
+        ),
+    ):
+        _exact(
+            f"two statements of a module, {label}",
+            _edit_result("r.ts", source, action),
+            expected,
+        )
+    _refused(
+        "remove_import_name: a default import keeps its empty-braces refusal",
+        _edit_result("r.ts", "import D, { a } from './x';\n", remove("./x", "a")),
+        "would leave an invalid empty braces fragment",
+    )
+
+    # read_imports lists the re-exports that have a source, with the imports.
+    def imports_of(name: str, source: str) -> str:
+        path = _write_temp(name, source)
+        try:
+            return Applier(path).read_imports()
+        finally:
+            os.remove(path)
+
+    _exact(
+        "read_imports: a mixed file lists imports and re-exports in file order",
+        imports_of(
+            "r.ts",
+            (
+                "import { x } from './x';\nimport type { Y } from './y';\n\n"
+                "export { a, b } from './brain-repo';\nexport * from './star';\n"
+                "export * as ns from './ns';\nexport type { T } from './t';\n"
+                "export {\n  m,\n  n,\n} from './multi';\nexport { only } from './only';\n"
+                "export { local1 };\nexport const k = 1;\n"
+            ),
+        ),
+        "import { x } from './x';\nimport type { Y } from './y';\n"
+        "export { a, b } from './brain-repo';\nexport * from './star';\n"
+        "export * as ns from './ns';\nexport type { T } from './t';\n"
+        "export {\n  m,\n  n,\n} from './multi';\nexport { only } from './only';",
+    )
+    _exact(
+        "read_imports: a pure barrel",
+        imports_of("index.js", "export * from './a';\nexport { b } from './b';\n"),
+        "export * from './a';\nexport { b } from './b';",
+    )
+    _exact(
+        "read_imports: a re-export above an import is listed first",
+        imports_of("r.ts", "export { a } from './a';\nimport { x } from './x';\n"),
+        "export { a } from './a';\nimport { x } from './x';",
+    )
+    _exact(
+        "read_imports: local exports are no imports",
+        imports_of("r.ts", "const a = 1;\nexport { a };\nexport const k = 2;\n"),
+        "(no imports found)",
+    )
+
+
 def test_get_signature():
     print("\n═══ get_signature ═══")
 
@@ -35610,6 +36153,7 @@ if __name__ == "__main__":
     test_final_ruby_clause_layout()
     test_feedback_jsonc_and_indent()
     test_feedback_expression_bodies()
+    test_feedback_reexports()
 
     # Reset all fixtures to clean state after tests
     for lang in FIXTURES:

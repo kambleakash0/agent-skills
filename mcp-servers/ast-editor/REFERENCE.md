@@ -8,7 +8,7 @@ Details behind the [README](./README.md). Every tool takes an absolute `file_pat
 | :--- | :--- | :--- |
 | `list_symbols` | | Outline of the file, one `<kind> <name> (line N)` per symbol. The name is the target to pass to other tools. |
 | `read_symbol` | `target`, `depth="full"` | Source of one symbol. `depth` is `full`, `interface` (a class's members as signatures) or `signature`. A config key returns its value (`full` only). |
-| `read_imports` | | The file's import and include statements. |
+| `read_imports` | | The file's import and include statements; in JS/TS also its `export ... from` re-exports. |
 | `find_references` | `target` | Every line using the identifier. A text match with no scope analysis, so unrelated same-named identifiers appear too. |
 | `replace_function` | `target`, `content` | Replaces a whole definition, with its decorators, `export` or C++ `template <...>` header. Takes `read_symbol`'s text back as is. Not for config files. |
 | `replace_function_body` | `target`, `content` | Replaces the body; the signature stays. |
@@ -23,10 +23,10 @@ Details behind the [README](./README.md). Every tool takes an absolute `file_pat
 | `delete_symbol` | `target`, `include_leading_comments=True` | Deletes a symbol, its decorators and, by default, the comment above it. Not for config files. |
 | `add_parameter` | `target`, `parameter`, `position="end"` | Adds a parameter at `"end"` or `"start"`. Rest and variadic parameters stay last. |
 | `remove_parameter` | `target`, `parameter_name` | Removes a parameter by name. |
-| `add_import` | `import_text` | Adds a whole import line into the group it belongs with, at its sorted place. Skips duplicates. |
-| `add_import_name` | `module`, `name` | Adds one name to an existing `from m import ...` (Python) or `import { ... } from "m"` (JS/TS). |
+| `add_import` | `import_text` | Adds a whole import line into the group it belongs with, at its sorted place. Skips duplicates. A JS/TS `export ... from` line goes after the file's last re-export, not into the imports. |
+| `add_import_name` | `module`, `name` | Adds one name to an existing `from m import ...` (Python) or `import { ... } from "m"` or `export { ... } from "m"` (JS/TS); when a module has both, the import is the one extended. |
 | `remove_import` | `import_text` | Removes the import statement whose text matches, multi-line ones included. A line that isn't an import is refused. |
-| `remove_import_name` | `module`, `name` | Removes one name from a named import; the line goes with its last name. |
+| `remove_import_name` | `module`, `name` | Removes one name from a named import (JS/TS: or re-export, the import first); the line goes with its last name. |
 | `edit_leading_comment` | `target`, `op`, `comment=""` | `op` is `add`, `replace` or `remove`. `comment` includes its markers (`# ...`, `/** ... */`). `add` is refused if a comment exists. |
 | `replace_docstring` | `target`, `new_docstring` | Python only. Sets a function, class or (with `target=""`) module docstring. Pass the string literal with its quotes. |
 | `add_key` | `parent_target`, `key`, `value` | Adds a key to an object, mapping, table or dict; `parent_target=""` is a config file's root. An existing key is refused. |
