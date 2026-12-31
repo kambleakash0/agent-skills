@@ -7,7 +7,7 @@ When editing `.py`, `.js`, `.ts`, `.c`, `.cpp`, `.rb`, `.go`, `.java`, `.json`, 
 1. **Find the target.** Call `list_symbols` first: every name it lists is a target (`Class.method`, `A.B.m`, fields and variables too). Names are case-sensitive.
    - C, C++ and Java overloads take their parameter types (`A.m(int, String)`, `A.m()`); a C++ definition outside its class is `A::f`. A struct, union, enum or class, or a TS `type` or `interface`, that shares its name with another symbol takes its keyword (`struct stat`, `type User`). In C++ and Java a method sharing a field's name is `A.x()` (the plain name is the field); in JS/TS the method is `A.x`.
    - `read_symbol(target)` returns exactly what `replace_function` replaces (decorators, `export` and a C++ `template <...>` header included): edit it and pass it back as is. `depth="interface"` gives a class's API, `depth="signature"` a signature. `read_imports` lists imports; call `find_references` before a rename.
-   - Dotted targets reach closures (`app.handler`, Go `cmd.RunE`). A JS/TS `const f = (x) => {...}` is function `f`; function tools also take a Go `var f = func() {...}`.
+   - Dotted targets reach closures (`app.handler`, `f.inner`, Go `cmd.RunE`). A JS/TS `const f = (x) => {...}` is function `f`; function tools also take a Go `var f = func() {...}`.
    - **Config files (JSON/YAML/TOML):** a target is the key path from the top level (`project.version`). Put a key with dots in double quotes: `"editor.fontSize"`, `a."b.c".d`. An array item is its index (`profiles.0.name`). Edit keys with `replace_value`, `delete_key`, `add_key`.
 2. **Adding content** - choose the narrowest tool:
    - Top-level code: `add_top_level` (`position="top"` goes after the imports and preamble).

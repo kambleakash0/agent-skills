@@ -6359,6 +6359,712 @@ def test_feedback_expression_bodies():
     )
 
 
+def test_feedback_nested_targets():
+    print(
+        "\n═══ nested functions, call-initialized consts, anonymous arrow exports ═══"
+    )
+
+    py = (
+        "def process():\n"
+        "    def save():\n"
+        "        return 1\n"
+        "    def load():\n"
+        "        return 2\n"
+        "    return save\n"
+        "\n"
+        "def other():\n"
+        "    def save():\n"
+        "        return 3\n"
+    )
+    svc = (
+        "import functools\n"
+        "\n"
+        "class Svc:\n"
+        "    def run(self):\n"
+        "        def step():\n"
+        "            def deep():\n"
+        "                return 1\n"
+        "            return deep\n"
+        "        class Local:\n"
+        "            n = 1\n"
+        "            def m(self):\n"
+        "                return 2\n"
+        "        value = 5\n"
+        "        return step\n"
+        "\n"
+        "    @functools.cache\n"
+        "    async def go(self):\n"
+        "        async def inner():\n"
+        "            return 3\n"
+        "        return inner\n"
+        "\n"
+        "def top():\n"
+        "    @functools.wraps(top)\n"
+        "    def deco():\n"
+        "        return 1\n"
+        "    return deco\n"
+    )
+    layer = (
+        "export const layer = Layer.effect(\n"
+        "  Tag,\n"
+        "  Effect.gen(function* () {\n"
+        "    const repo = yield* Repo;\n"
+        "    const loadInstanceState = () => repo.load();\n"
+        "    return { loadInstanceState };\n"
+        "  }),\n"
+        ");\n"
+    )
+    form = (
+        "export function Form() {\n"
+        "  async function submit() {\n"
+        "    return 1;\n"
+        "  }\n"
+        "  const reset = async () => {\n"
+        "    return 2;\n"
+        "  };\n"
+        "  const label = 'x';\n"
+        "  return <div onClick={submit} />;\n"
+        "}\n"
+    )
+    store = (
+        "export class Store {\n"
+        "  handler = () => {\n"
+        "    function onClick() { return 1; }\n"
+        "    return onClick;\n"
+        "  };\n"
+        "  load() {\n"
+        "    const fetchIt = async () => 1;\n"
+        "    return fetchIt;\n"
+        "  }\n"
+        "}\n"
+    )
+    js = (
+        "function outer() {\n"
+        "  function helper() {\n"
+        "    return function () {};\n"
+        "  }\n"
+        "  var legacy = function () {};\n"
+        "  let n = 1;\n"
+        "  return helper;\n"
+        "}\n"
+    )
+
+    # list_symbols lists the nested functions, not the local variables.
+    listings = [
+        (
+            "python",
+            "n.py",
+            py,
+            (
+                "function process (line 1)\n"
+                "  function process.save (line 2)\n"
+                "  function process.load (line 4)\n"
+                "function other (line 8)\n"
+                "  function other.save (line 9)"
+            ),
+        ),
+        (
+            "python methods, classes, decorators and depth",
+            "s.py",
+            svc,
+            (
+                "class Svc (line 3)\n"
+                "  method Svc.run (line 4)\n"
+                "    function Svc.run.step (line 5)\n"
+                "      function Svc.run.step.deep (line 6)\n"
+                "    class Svc.run.Local (line 9)\n"
+                "      method Svc.run.Local.m (line 11)\n"
+                "  method Svc.go (line 16)\n"
+                "    function Svc.go.inner (line 18)\n"
+                "function top (line 22)\n"
+                "  function top.deco (line 23)"
+            ),
+        ),
+        (
+            "javascript",
+            "n.js",
+            js,
+            (
+                "function outer (line 1)\n"
+                "  function outer.helper (line 2)\n"
+                "  function outer.legacy (line 5)"
+            ),
+        ),
+        (
+            "typescript class field and method",
+            "n.ts",
+            store,
+            (
+                "class Store (line 1)\n"
+                "  field Store.handler (line 2)\n"
+                "    function Store.handler.onClick (line 3)\n"
+                "  method Store.load (line 6)\n"
+                "    function Store.load.fetchIt (line 7)"
+            ),
+        ),
+        (
+            "tsx component",
+            "f.tsx",
+            form,
+            (
+                "function Form (line 1)\n"
+                "  function Form.submit (line 2)\n"
+                "  function Form.reset (line 5)"
+            ),
+        ),
+        (
+            "effect layer",
+            "l.ts",
+            layer,
+            "constant layer (line 1)\n  function layer.loadInstanceState (line 5)",
+        ),
+        (
+            "no nested function: no change",
+            "m.ts",
+            "function f() {\n  const x = 1;\n  class C { n = 1; }\n}\nconst g = foo(1);\n",
+            "function f (line 1)\nconstant g (line 5)",
+        ),
+    ]
+    for label, name, source, expected in listings:
+        _exact(
+            f"nested targets: list_symbols {label}",
+            _read_result(name, source, lambda a: a.list_symbols()),
+            expected,
+        )
+        _listed_targets_resolve(f"nested targets: {label}", name, source)
+
+    # Dotted reads and edits.
+    _exact(
+        "nested targets: read_symbol other.save",
+        _read_result("n.py", py, lambda a: a.read_symbol("other.save")),
+        "def save():\n        return 3",
+    )
+    _exact(
+        "nested targets: read_symbol A.m.inner.deep",
+        _read_result("s.py", svc, lambda a: a.read_symbol("Svc.run.step.deep")),
+        "def deep():\n                return 1",
+    )
+    _exact(
+        "nested targets: read_symbol of a decorated nested function",
+        _read_result("s.py", svc, lambda a: a.read_symbol("top.deco")),
+        "@functools.wraps(top)\n    def deco():\n        return 1",
+    )
+    _exact(
+        "nested targets: read_symbol Form.submit",
+        _read_result("f.tsx", form, lambda a: a.read_symbol("Form.submit")),
+        "async function submit() {\n    return 1;\n  }",
+    )
+    _exact(
+        "nested targets: read_symbol Form.reset",
+        _read_result("f.tsx", form, lambda a: a.read_symbol("Form.reset")),
+        "const reset = async () => {\n    return 2;\n  };",
+    )
+    _exact(
+        "nested targets: read_symbol layer.loadInstanceState",
+        _read_result("l.ts", layer, lambda a: a.read_symbol("layer.loadInstanceState")),
+        "const loadInstanceState = () => repo.load();",
+    )
+    _exact(
+        "nested targets: read_symbol Store.handler.onClick",
+        _read_result("n.ts", store, lambda a: a.read_symbol("Store.handler.onClick")),
+        "function onClick() { return 1; }",
+    )
+    _exact(
+        "nested targets: replace_in_body on a nested python function",
+        _edit_result(
+            "n.py",
+            py,
+            lambda a: a.replace_in_body("other.save", "return 3", "return 4"),
+        ),
+        py.replace("return 3", "return 4"),
+    )
+    _exact(
+        "nested targets: replace_in_body three levels deep",
+        _edit_result(
+            "s.py",
+            svc,
+            lambda a: a.replace_in_body("Svc.run.step.deep", "return 1", "return 9"),
+        ),
+        svc.replace(
+            "return 1\n            return deep", "return 9\n            return deep"
+        ),
+    )
+    _exact(
+        "nested targets: replace_function on a nested python function",
+        _edit_result(
+            "n.py",
+            py,
+            lambda a: a.replace_function("process.load", "def load():\n    return 20"),
+        ),
+        py.replace("return 2\n", "return 20\n"),
+    )
+    _exact(
+        "nested targets: delete_symbol on a decorated nested function",
+        _edit_result("s.py", svc, lambda a: a.delete_symbol("top.deco")),
+        svc.replace(
+            "    @functools.wraps(top)\n    def deco():\n        return 1\n", ""
+        ),
+    )
+    _exact(
+        "nested targets: replace_function on a nested tsx function",
+        _edit_result(
+            "f.tsx",
+            form,
+            lambda a: a.replace_function(
+                "Form.submit", "async function submit() {\n  return 10;\n}"
+            ),
+        ),
+        form.replace("return 1;", "return 10;"),
+    )
+    _exact(
+        "nested targets: replace_in_body on a closure of a call-initialized const",
+        _edit_result(
+            "l.ts",
+            layer,
+            lambda a: a.replace_in_body(
+                "layer.loadInstanceState", "repo.load()", "repo.load(2)"
+            ),
+        ),
+        layer.replace("repo.load()", "repo.load(2)"),
+    )
+    _exact(
+        "nested targets: replace_in_body on an arrow in a class field",
+        _edit_result(
+            "n.ts",
+            store,
+            lambda a: a.replace_in_body(
+                "Store.handler.onClick", "return 1", "return 2"
+            ),
+        ),
+        store.replace("return 1", "return 2"),
+    )
+    _exact(
+        "nested targets: a local variable is no listed name but still reads",
+        _read_result("s.py", svc, lambda a: a.read_symbol("Svc.run.value")),
+        "value = 5",
+    )
+
+    # add_method and add_field still take classes only.
+    for tool, target in (("add_method", "process"), ("add_method", "Svc.run")):
+        _refused(
+            f"nested targets: {tool} on {target}",
+            _edit_result(
+                "n.py" if target == "process" else "s.py",
+                py if target == "process" else svc,
+                lambda a, tool=tool, target=target: getattr(a, tool)(
+                    target, "def z(self):\n    pass"
+                ),
+            ),
+            f"'{target}' is a function, not a class",
+        )
+
+    # A bare name: the top level wins, one nested match resolves, several refuse.
+    top_wins = py + "\ndef save():\n    return 0\n"
+    _exact(
+        "nested targets: a top-level symbol wins over nested ones",
+        _read_result("n.py", top_wins, lambda a: a.read_symbol("save")),
+        "def save():\n    return 0",
+    )
+    _exact(
+        "nested targets: one nested match resolves a bare name",
+        _read_result("n.py", py, lambda a: a.read_symbol("load")),
+        "def load():\n        return 2",
+    )
+    _exact(
+        "nested targets: one nested match resolves a bare name (deep)",
+        _read_result("s.py", svc, lambda a: a.read_symbol("deep")),
+        "def deep():\n                return 1",
+    )
+    ambiguous = [
+        (
+            "python",
+            "n.py",
+            py,
+            "save",
+            "'save' matches nested functions process.save (line 2) and other.save (line 9): use the dotted name",
+        ),
+        (
+            "typescript, three scopes and both kinds",
+            "d.ts",
+            (
+                "function a() {\n  function dup() {}\n}\n"
+                "function b() {\n  const dup = () => 1;\n}\n"
+                "function c() {\n  const dup = function () {};\n}\n"
+            ),
+            "dup",
+            "'dup' matches nested functions a.dup (line 2), b.dup (line 5) and c.dup (line 8): use the dotted name",
+        ),
+        (
+            "python methods of local classes",
+            "m.py",
+            (
+                "def a():\n    class K:\n        def run(self): pass\n"
+                "def b():\n    class K:\n        def run(self): pass\n"
+            ),
+            "run",
+            "'run' matches nested functions a.K.run (line 3) and b.K.run (line 6): use the dotted name",
+        ),
+    ]
+    for label, name, source, target, message in ambiguous:
+        _refused(
+            f"nested targets: ambiguous bare name ({label})",
+            _edit_result(name, source, lambda a, target=target: a.read_symbol(target)),
+            message,
+        )
+        _refused(
+            f"nested targets: ambiguous bare name in an edit ({label})",
+            _edit_result(
+                name,
+                source,
+                lambda a, target=target: a.replace_in_body(target, "pass", "pass"),
+            ),
+            message,
+        )
+    _exact(
+        "nested targets: the same name twice in one scope is one match",
+        _read_result(
+            "t.py",
+            "def a():\n    def f():\n        return 1\n    def f():\n        return 2\n",
+            lambda a: a.read_symbol("f"),
+        ),
+        "def f():\n        return 1",
+    )
+    _exact(
+        "nested targets: a function in an anonymous callback is not counted",
+        _read_result(
+            "c.ts",
+            "describe('a', () => {\n  function help() { return 1; }\n});\n"
+            "describe('b', () => {\n  function help() { return 2; }\n});\n",
+            lambda a: a.read_symbol("help"),
+        ),
+        "function help() { return 1; }",
+    )
+    # A dotted name goes through a const of functions only: the key path of an
+    # object literal must not find a local of one of its methods.
+    config = (
+        "export const CONFIG = {\n"
+        "  db: { port: 5432 },\n"
+        "  port: 80,\n"
+        "  start() {\n"
+        "    const db = null;\n"
+        "    const port = 5;\n"
+        "  },\n"
+        "};\n"
+    )
+    _exact(
+        "nested targets: replace_value on a key of an object is not captured by a local",
+        _edit_result("c.ts", config, lambda a: a.replace_value("CONFIG.port", "81")),
+        config.replace("port: 80", "port: 81"),
+    )
+    _exact(
+        "nested targets: replace_value on an object key beside a local of its name",
+        _edit_result("c.ts", config, lambda a: a.replace_value("CONFIG.db", "{}")),
+        config.replace("db: { port: 5432 }", "db: {}"),
+    )
+    _refused(
+        "nested targets: read_symbol of an object key is not a local",
+        _read_result("c.ts", config, lambda a: a.read_symbol("CONFIG.port")),
+        "Target 'CONFIG.port' not found",
+    )
+    # A refusal offers only names that resolve.
+    anonymous = (
+        "export default memo(function () { function x() { return 1; } });\n"
+        "function a() { function x() { return 2; } }\n"
+    )
+    _exact(
+        "nested targets: a function in an export default call is not counted",
+        _read_result("a.js", anonymous, lambda a: a.read_symbol("x")),
+        "function x() { return 2; }",
+    )
+    _exact(
+        "nested targets: a function in a class field call is not counted",
+        _read_result(
+            "c.js",
+            "class K { m = memo(() => { function x() { return 1; } }); }\n"
+            "function a() { function x() { return 2; } }\n",
+            lambda a: a.read_symbol("x"),
+        ),
+        "function x() { return 2; }",
+    )
+    _exact(
+        "nested targets: a function in a class expression is not counted",
+        _read_result(
+            "d.js",
+            "const A = class { m() { function x() { return 1; } } };\n"
+            "function a() { function x() { return 2; } }\n",
+            lambda a: a.read_symbol("x"),
+        ),
+        "function x() { return 2; }",
+    )
+
+    # The body of a const that a call initializes.
+    memo = "const Home = memo(function Home() {\n  return <div />;\n});\nexport default Home;\n"
+    fwd = (
+        "export const Input = forwardRef<HTMLInputElement, Props>((props, ref) => {\n"
+        "  return <input ref={ref} />;\n"
+        "});\n"
+    )
+    chain = (
+        "export const store = createStore\n"
+        "  .with(Config)\n"
+        "  .build(async () => {\n"
+        "    await boot();\n"
+        "    return 1;\n"
+        "  });\n"
+    )
+    obs = (
+        "const View = (observer(() => {\n  return 1;\n}) as Wrapped);\n"
+        "const Late = await lazy(() => {\n  return 2;\n});\n"
+    )
+    bodies = [
+        (
+            "effect gen",
+            "l.ts",
+            layer,
+            lambda a: a.replace_in_body("layer", "repo.load()", "repo.load(1)"),
+            layer.replace("repo.load()", "repo.load(1)"),
+        ),
+        (
+            "memo",
+            "h.tsx",
+            memo,
+            lambda a: a.replace_in_body("Home", "<div />", "<main />"),
+            memo.replace("<div />", "<main />"),
+        ),
+        (
+            "forwardRef",
+            "i.tsx",
+            fwd,
+            lambda a: a.replace_in_body("Input", "<input ref={ref} />", "<input />"),
+            fwd.replace("<input ref={ref} />", "<input />"),
+        ),
+        (
+            "callee chain",
+            "s.ts",
+            chain,
+            lambda a: a.replace_in_body("store", "await boot();", "await init();"),
+            chain.replace("boot", "init"),
+        ),
+        (
+            "as and parentheses",
+            "o.ts",
+            obs,
+            lambda a: a.replace_in_body("View", "return 1", "return 3"),
+            obs.replace("return 1", "return 3"),
+        ),
+        (
+            "await",
+            "o.ts",
+            obs,
+            lambda a: a.delete_in_body("Late", "return 2;"),
+            obs.replace("  return 2;\n", ""),
+        ),
+        (
+            "insert_in_body at top",
+            "h.tsx",
+            memo,
+            lambda a: a.insert_in_body("Home", "const x = 1;", at="top"),
+            memo.replace("  return", "  const x = 1;\n  return"),
+        ),
+        (
+            "insert_in_body after",
+            "i.tsx",
+            fwd,
+            lambda a: a.insert_in_body(
+                "Input", "log(props);", before="return <input ref={ref} />;"
+            ),
+            fwd.replace("  return", "  log(props);\n  return"),
+        ),
+        (
+            "replace_function_body",
+            "l.ts",
+            layer,
+            lambda a: a.replace_function_body("layer", "return 1;"),
+            (
+                "export const layer = Layer.effect(\n  Tag,\n  Effect.gen(function* () {\n"
+                "    return 1;\n  }),\n);\n"
+            ),
+        ),
+    ]
+    for label, name, source, action, expected in bodies:
+        _exact(
+            f"nested targets: call-initialized const body ({label})",
+            _edit_result(name, source, action),
+            expected,
+        )
+    _exact(
+        "nested targets: a call-initialized const reads as a constant",
+        _read_result("h.tsx", memo, lambda a: a.read_symbol("Home", "signature")),
+        "REFUSED: 'Home' is a constant, which has no signature "
+        "(depth='signature' is for functions and class headers); read it with depth='full'",
+    )
+    _exact(
+        "nested targets: an expression-bodied function in a call",
+        _edit_result(
+            "e.ts",
+            "const ex = wrap(() => 7);\n",
+            lambda a: a.replace_in_body("ex", "7", "8"),
+        ),
+        "const ex = wrap(() => 8);\n",
+    )
+    shape = "'ex' is an arrow function with an expression body (`(...) => expression`), not a block of statements"
+    for label, action in (
+        ("insert_in_body", lambda a: a.insert_in_body("ex", "x", at="top")),
+        ("replace_function_body", lambda a: a.replace_function_body("ex", "return 1;")),
+    ):
+        _refused(
+            f"nested targets: {label} on an expression-bodied function in a call",
+            _edit_result("e.ts", "const ex = wrap(() => 7);\n", action),
+            f"{shape}: edit part of the expression with replace_in_body, or rewrite it with replace_function",
+        )
+    several = (
+        "const builder = make()\n"
+        "  .add(function () {\n"
+        "    return 1;\n"
+        "  })\n"
+        "  .add(() => 2)\n"
+        "  .add(() => {\n"
+        "    return 3;\n"
+        "  });\n"
+    )
+    for label, action in (
+        ("replace_in_body", lambda a: a.replace_in_body("builder", "return 1", "x")),
+        ("delete_in_body", lambda a: a.delete_in_body("builder", "return 1")),
+        ("insert_in_body", lambda a: a.insert_in_body("builder", "x", at="top")),
+        ("replace_function_body", lambda a: a.replace_function_body("builder", "x")),
+    ):
+        _refused(
+            f"nested targets: {label} on a call with several functions",
+            _edit_result("b.ts", several, action),
+            "'builder' is a call with 3 function arguments (lines 2, 5 and 6): "
+            "target a named closure from list_symbols, or use replace_function",
+        )
+    _refused(
+        "nested targets: two functions name two lines",
+        _edit_result(
+            "b.ts",
+            "const two = a(() => {\n  return 1;\n}, () => {\n  return 2;\n});\n",
+            lambda a: a.replace_in_body("two", "return 1", "x"),
+        ),
+        "'two' is a call with 2 function arguments (lines 1 and 3): ",
+    )
+    for label, action in (
+        ("replace_in_body", lambda a: a.replace_in_body("plain", "x", "y")),
+        ("insert_in_body", lambda a: a.insert_in_body("plain", "x", at="top")),
+    ):
+        _refused(
+            f"nested targets: {label} on a call with no function",
+            _edit_result("p.ts", "const plain = foo(1, bar(2));\n", action),
+            "Could not find body block for target 'plain': it is a call with no function argument",
+        )
+    _refused(
+        "nested targets: a const that is no call keeps the old message",
+        _edit_result(
+            "p.ts", "const val = 5;\n", lambda a: a.replace_in_body("val", "5", "6")
+        ),
+        "Could not find body block for target 'val'",
+    )
+    _refused(
+        "nested targets: an object argument is not searched",
+        _edit_result(
+            "p.ts",
+            "const o = foo({ run() { return 1; } }, [() => 1]);\n",
+            lambda a: a.replace_in_body("o", "return 1", "x"),
+        ),
+        "Could not find body block for target 'o': it is a call with no function argument",
+    )
+
+    # An anonymous arrow function as default export is 'default'.
+    arrow = "export default () => {\n  return <div />;\n};\n"
+    asynchronous = (
+        "export default async (a) => {\n  function inner() {}\n  return a;\n};\n"
+    )
+    expression = "export default (a: number) => a * 2;\n"
+    _exact(
+        "nested targets: list_symbols of an arrow default export",
+        _read_result("p.tsx", arrow, lambda a: a.list_symbols()),
+        "function default (line 1)",
+    )
+    _exact(
+        "nested targets: list_symbols of an async arrow default export",
+        _read_result("p.ts", asynchronous, lambda a: a.list_symbols()),
+        "function default (line 1)\n  function default.inner (line 2)",
+    )
+    _exact(
+        "nested targets: read_symbol of an arrow default export",
+        _read_result("p.tsx", arrow, lambda a: a.read_symbol("default")),
+        "export default () => {\n  return <div />;\n};",
+    )
+    _exact(
+        "nested targets: read_symbol of an async arrow default export",
+        _read_result("p.ts", asynchronous, lambda a: a.read_symbol("default.inner")),
+        "function inner() {}",
+    )
+    _exact(
+        "nested targets: replace_in_body in an arrow default export",
+        _edit_result(
+            "p.tsx",
+            arrow,
+            lambda a: a.replace_in_body("default", "<div />", "<main />"),
+        ),
+        arrow.replace("<div />", "<main />"),
+    )
+    _exact(
+        "nested targets: replace_function of an arrow default export",
+        _edit_result(
+            "p.tsx",
+            arrow,
+            lambda a: a.replace_function(
+                "default", "export default () => {\n  return null;\n};"
+            ),
+        ),
+        "export default () => {\n  return null;\n};\n",
+    )
+    _exact(
+        "nested targets: replace_in_body in an expression-bodied arrow default",
+        _edit_result(
+            "p.ts", expression, lambda a: a.replace_in_body("default", "a * 2", "a * 3")
+        ),
+        "export default (a: number) => a * 3;\n",
+    )
+    _exact(
+        "nested targets: replace_function_body of an async arrow default",
+        _edit_result(
+            "p.ts",
+            asynchronous,
+            lambda a: a.replace_function_body("default", "return 0;"),
+        ),
+        "export default async (a) => {\n  return 0;\n};\n",
+    )
+    _exact(
+        "nested targets: an object default export is still 'default' for keys",
+        _edit_result(
+            "c.ts",
+            "export default {\n  port: 1,\n};\n",
+            lambda a: a.add_key("default", "host", "'h'"),
+        ),
+        "export default {\n  port: 1,\n  host: 'h',\n};\n",
+    )
+    _exact(
+        "nested targets: an array default export is still 'default' for appends",
+        _edit_result(
+            "c.ts",
+            "export default [1, 2];\n",
+            lambda a: a.append_to_array("default", "3"),
+        ),
+        "export default [1, 2, 3];\n",
+    )
+    _exact(
+        "nested targets: a named default arrow keeps its name",
+        _read_result(
+            "p.ts",
+            "const Page = () => 1;\nexport default Page;\n",
+            lambda a: a.list_symbols(),
+        ),
+        "function Page (line 1)",
+    )
+
+
 def test_feedback_reexports():
     print("\n═══ JS/TS re-exports `export { ... } from` in the import tools ═══")
 
@@ -6899,6 +7605,492 @@ def test_feedback_reexports():
         "read_imports: local exports are no imports",
         imports_of("r.ts", "const a = 1;\nexport { a };\nexport const k = 2;\n"),
         "(no imports found)",
+    )
+
+
+def test_feedback_entry_comments():
+    print("\n═══ edit_leading_comment on object and dict entries ═══")
+
+    def comment(target, op, text=""):
+        return lambda a: a.edit_leading_comment(target, op, text)
+
+    ts = "export const MODELS = {\n  anthropic: 'claude',\n  openai: 'gpt',\n};\n"
+    nested = (
+        "const CONFIG = {\n  server: {\n    port: 1,\n    'api-key': 'k',\n"
+        "    tls: {\n      cert: 'c',\n    },\n  },\n  debug,\n  run() {},\n};\n"
+    )
+    old = (
+        "const CONFIG = {\n  // old\n  a: 1,\n  /* b1 */\n  b: 2,\n"
+        "  // keep\n  // two\n  c: 3,\n};\n"
+    )
+    py = "CONFIG = {\n    'port': 1,\n    'db': {\n        'host': 'h',\n        \"user\": 'u',\n    },\n}\n"
+    # (label, file name, source, action, expected file text)
+    cases = [
+        (
+            "ts add: top-level entry",
+            "m.ts",
+            ts,
+            comment("MODELS.anthropic", "add", "// default model"),
+            "export const MODELS = {\n  // default model\n  anthropic: 'claude',\n  openai: 'gpt',\n};\n",
+        ),
+        (
+            "ts add: last entry",
+            "m.ts",
+            ts,
+            comment("MODELS.openai", "add", "// gpt"),
+            "export const MODELS = {\n  anthropic: 'claude',\n  // gpt\n  openai: 'gpt',\n};\n",
+        ),
+        (
+            "js add: block comment",
+            "m.js",
+            ts,
+            comment("MODELS.openai", "add", "/** The GPT model. */"),
+            "export const MODELS = {\n  anthropic: 'claude',\n  /** The GPT model. */\n  openai: 'gpt',\n};\n",
+        ),
+        (
+            "ts add: nested entry",
+            "m.ts",
+            nested,
+            comment("CONFIG.server.port", "add", "// the port"),
+            nested.replace("    port: 1,", "    // the port\n    port: 1,"),
+        ),
+        (
+            "ts add: entry two levels down",
+            "m.ts",
+            nested,
+            comment("CONFIG.server.tls.cert", "add", "// the cert"),
+            nested.replace("      cert: 'c',", "      // the cert\n      cert: 'c',"),
+        ),
+        (
+            "ts add: nested object entry itself",
+            "m.ts",
+            nested,
+            comment("CONFIG.server.tls", "add", "// TLS"),
+            nested.replace("    tls: {", "    // TLS\n    tls: {"),
+        ),
+        (
+            "ts add: quoted key as the dict tools take it",
+            "m.ts",
+            nested,
+            comment('CONFIG.server."api-key"', "add", "// secret"),
+            nested.replace("    'api-key'", "    // secret\n    'api-key'"),
+        ),
+        (
+            "ts add: single-quoted key",
+            "m.ts",
+            nested,
+            comment("CONFIG.server.'api-key'", "add", "// secret"),
+            nested.replace("    'api-key'", "    // secret\n    'api-key'"),
+        ),
+        (
+            "ts add: shorthand property",
+            "m.ts",
+            nested,
+            comment("CONFIG.debug", "add", "// verbose"),
+            nested.replace("  debug,", "  // verbose\n  debug,"),
+        ),
+        (
+            "ts add: method entry",
+            "m.ts",
+            nested,
+            comment("CONFIG.run", "add", "// start it"),
+            nested.replace("  run() {}", "  // start it\n  run() {}"),
+        ),
+        (
+            "ts add: async method entry",
+            "m.ts",
+            "const o = {\n  async go() {},\n};\n",
+            comment("o.go", "add", "// go"),
+            "const o = {\n  // go\n  async go() {},\n};\n",
+        ),
+        (
+            "ts add: let",
+            "m.ts",
+            "let o = {\n  a: 1,\n};\n",
+            comment("o.a", "add", "// a"),
+            "let o = {\n  // a\n  a: 1,\n};\n",
+        ),
+        (
+            "ts add: var",
+            "m.js",
+            "var o = {\n  a: 1,\n};\n",
+            comment("o.a", "add", "// a"),
+            "var o = {\n  // a\n  a: 1,\n};\n",
+        ),
+        (
+            "ts add: object with `as const`",
+            "m.ts",
+            "export const o = {\n  a: 1,\n} as const;\n",
+            comment("o.a", "add", "// a"),
+            "export const o = {\n  // a\n  a: 1,\n} as const;\n",
+        ),
+        (
+            "ts add: export default",
+            "m.ts",
+            "export default {\n  name: 'x',\n  data: {\n    n: 1,\n  },\n};\n",
+            comment("default.name", "add", "// the name"),
+            "export default {\n  // the name\n  name: 'x',\n  data: {\n    n: 1,\n  },\n};\n",
+        ),
+        (
+            "ts add: nested entry under export default",
+            "m.ts",
+            "export default {\n  data: {\n    n: 1,\n  },\n};\n",
+            comment("default.data.n", "add", "// count"),
+            "export default {\n  data: {\n    // count\n    n: 1,\n  },\n};\n",
+        ),
+        (
+            "js add: module.exports",
+            "m.js",
+            "module.exports = {\n  a: 1,\n  b: {\n    c: 2,\n  },\n};\n",
+            comment("module.exports.a", "add", "// a"),
+            "module.exports = {\n  // a\n  a: 1,\n  b: {\n    c: 2,\n  },\n};\n",
+        ),
+        (
+            "js add: nested entry under module.exports",
+            "m.js",
+            "module.exports = {\n  a: 1,\n  b: {\n    c: 2,\n  },\n};\n",
+            comment("module.exports.b.c", "add", "// c"),
+            "module.exports = {\n  a: 1,\n  b: {\n    // c\n    c: 2,\n  },\n};\n",
+        ),
+        (
+            "ts replace: line comment",
+            "m.ts",
+            old,
+            comment("CONFIG.a", "replace", "// new"),
+            old.replace("  // old\n", "  // new\n"),
+        ),
+        (
+            "ts replace: block comment",
+            "m.ts",
+            old,
+            comment("CONFIG.b", "replace", "// was a block"),
+            old.replace("  /* b1 */\n", "  // was a block\n"),
+        ),
+        (
+            "ts replace: with no comment adds one",
+            "m.ts",
+            ts,
+            comment("MODELS.openai", "replace", "// gpt"),
+            "export const MODELS = {\n  anthropic: 'claude',\n  // gpt\n  openai: 'gpt',\n};\n",
+        ),
+        (
+            "ts replace: multi-line comment over a two-line one",
+            "m.ts",
+            old,
+            comment("CONFIG.c", "replace", "/**\n * Three.\n */"),
+            old.replace("  // keep\n  // two\n", "  /**\n   * Three.\n   */\n"),
+        ),
+        (
+            "ts add: multi-line comment",
+            "m.ts",
+            ts,
+            comment("MODELS.openai", "add", "// line one\n// line two"),
+            "export const MODELS = {\n  anthropic: 'claude',\n  // line one\n  // line two\n  openai: 'gpt',\n};\n",
+        ),
+        (
+            "ts remove: line comment",
+            "m.ts",
+            old,
+            comment("CONFIG.a", "remove"),
+            old.replace("  // old\n", ""),
+        ),
+        (
+            "ts remove: two-line comment",
+            "m.ts",
+            old,
+            comment("CONFIG.c", "remove"),
+            old.replace("  // keep\n  // two\n", ""),
+        ),
+        (
+            "ts remove: block comment",
+            "m.ts",
+            old,
+            comment("CONFIG.b", "remove"),
+            old.replace("  /* b1 */\n", ""),
+        ),
+        (
+            "py add: dict entry",
+            "c.py",
+            py,
+            comment("CONFIG.port", "add", "# the port"),
+            py.replace("    'port'", "    # the port\n    'port'"),
+        ),
+        (
+            "py add: key written as the dict tools take it",
+            "c.py",
+            py,
+            comment('CONFIG."port"', "add", "# the port"),
+            py.replace("    'port'", "    # the port\n    'port'"),
+        ),
+        (
+            "py add: nested dict entry",
+            "c.py",
+            py,
+            comment("CONFIG.db.host", "add", "# host name"),
+            py.replace("        'host'", "        # host name\n        'host'"),
+        ),
+        (
+            "py add: nested entry, quoted keys",
+            "c.py",
+            py,
+            comment('CONFIG."db"."user"', "add", "# login"),
+            py.replace('        "user"', '        # login\n        "user"'),
+        ),
+        (
+            "py add: nested dict itself",
+            "c.py",
+            py,
+            comment("CONFIG.db", "add", "# the database"),
+            py.replace("    'db'", "    # the database\n    'db'"),
+        ),
+        (
+            "py add: annotated assignment",
+            "c.py",
+            "CONFIG: dict = {\n    'a': 1,\n}\n",
+            comment("CONFIG.a", "add", "# a"),
+            "CONFIG: dict = {\n    # a\n    'a': 1,\n}\n",
+        ),
+        (
+            "py add: multi-line comment",
+            "c.py",
+            py,
+            comment("CONFIG.port", "add", "# one\n# two"),
+            py.replace("    'port'", "    # one\n    # two\n    'port'"),
+        ),
+        (
+            "py replace: existing comment",
+            "c.py",
+            "CONFIG = {\n    # old\n    # older\n    'port': 1,\n}\n",
+            comment("CONFIG.port", "replace", "# new"),
+            "CONFIG = {\n    # new\n    'port': 1,\n}\n",
+        ),
+        (
+            "py remove: existing comment",
+            "c.py",
+            "CONFIG = {\n    'a': 1,\n    # old\n    'port': 1,\n}\n",
+            comment("CONFIG.port", "remove"),
+            "CONFIG = {\n    'a': 1,\n    'port': 1,\n}\n",
+        ),
+        (
+            "py replace: nested entry",
+            "c.py",
+            "CONFIG = {\n    'db': {\n        # old\n        'host': 1,\n    },\n}\n",
+            comment("CONFIG.db.host", "replace", "# new"),
+            "CONFIG = {\n    'db': {\n        # new\n        'host': 1,\n    },\n}\n",
+        ),
+        (
+            "ts add: tab-indented entry",
+            "m.ts",
+            "const o = {\n\ta: {\n\t\tb: 1,\n\t},\n};\n",
+            comment("o.a.b", "add", "// b\n// bee"),
+            "const o = {\n\ta: {\n\t\t// b\n\t\t// bee\n\t\tb: 1,\n\t},\n};\n",
+        ),
+        (
+            "ts replace: tab-indented entry",
+            "m.ts",
+            "const o = {\n\t// old\n\ta: 1,\n};\n",
+            comment("o.a", "replace", "// new"),
+            "const o = {\n\t// new\n\ta: 1,\n};\n",
+        ),
+        (
+            "py add: tab-indented entry",
+            "c.py",
+            "CONFIG = {\n\t'port': 1,\n}\n",
+            comment("CONFIG.port", "add", "# the port"),
+            "CONFIG = {\n\t# the port\n\t'port': 1,\n}\n",
+        ),
+        (
+            "py remove: tab-indented entry",
+            "c.py",
+            "CONFIG = {\n\t# the port\n\t'port': 1,\n}\n",
+            comment("CONFIG.port", "remove"),
+            "CONFIG = {\n\t'port': 1,\n}\n",
+        ),
+    ]
+    for label, name, source, action, expected in cases:
+        _exact(label, _edit_result(name, source, action), expected)
+
+    # A name find_node_by_name resolves keeps its behavior: a closure of an
+    # object, a method of a class.
+    app = "const app = {\n  handler: (x) => x,\n};\n"
+    _exact(
+        "closure target: comment goes above the pair as before",
+        _edit_result("m.js", app, comment("app.handler", "add", "// handle")),
+        "const app = {\n  // handle\n  handler: (x) => x,\n};\n",
+    )
+    _exact(
+        "class member target: unchanged",
+        _edit_result(
+            "m.ts",
+            "class K {\n  m() {}\n}\n",
+            comment("K.m", "add", "// method"),
+        ),
+        "class K {\n  // method\n  m() {}\n}\n",
+    )
+
+    # CRLF files keep their line endings.
+    _exact(
+        "ts add: CRLF",
+        _edit_result(
+            "m.ts",
+            ts.replace("\n", "\r\n"),
+            comment("MODELS.openai", "add", "// gpt\n// 5"),
+            "\r\n",
+        ),
+        "export const MODELS = {\r\n  anthropic: 'claude',\r\n  // gpt\r\n  // 5\r\n  openai: 'gpt',\r\n};\r\n",
+    )
+    _exact(
+        "ts replace: CRLF",
+        _edit_result(
+            "m.ts",
+            old.replace("\n", "\r\n"),
+            comment("CONFIG.a", "replace", "// new"),
+            "\r\n",
+        ),
+        old.replace("  // old\n", "  // new\n").replace("\n", "\r\n"),
+    )
+    _exact(
+        "ts remove: CRLF",
+        _edit_result(
+            "m.ts",
+            old.replace("\n", "\r\n"),
+            comment("CONFIG.c", "remove"),
+            "\r\n",
+        ),
+        old.replace("  // keep\n  // two\n", "").replace("\n", "\r\n"),
+    )
+    _exact(
+        "py add: CRLF",
+        _edit_result(
+            "c.py",
+            py.replace("\n", "\r\n"),
+            comment("CONFIG.db.host", "add", "# host\n# name"),
+            "\r\n",
+        ),
+        py.replace(
+            "        'host'", "        # host\n        # name\n        'host'"
+        ).replace("\n", "\r\n"),
+    )
+
+    # An entry that shares its line is refused: the comment line above it
+    # would belong to what the line starts with.
+    shares = [
+        ("ts, one-line object", "m.ts", "const o = { a: 1, b: 2 };\n", "o.b"),
+        (
+            "ts, first entry after the brace",
+            "m.ts",
+            "const o = { a: 1,\n  b: 2 };\n",
+            "o.a",
+        ),
+        (
+            "ts, second entry on a line",
+            "m.ts",
+            "const o = {\n  a: 1, b: 2,\n};\n",
+            "o.b",
+        ),
+        (
+            "ts, nested one-line object",
+            "m.ts",
+            "const o = {\n  a: { b: 1 },\n};\n",
+            "o.a.b",
+        ),
+        ("ts, export default", "m.ts", "export default { a: 1 };\n", "default.a"),
+        ("py, one-line dict", "c.py", "CONFIG = {'a': 1, 'b': 2}\n", "CONFIG.b"),
+        (
+            "py, first entry after the brace",
+            "c.py",
+            "CONFIG = {'a': 1,\n    'b': 2}\n",
+            "CONFIG.a",
+        ),
+        (
+            "py, nested one-line dict",
+            "c.py",
+            "CONFIG = {\n    'a': {'b': 1},\n}\n",
+            "CONFIG.a.b",
+        ),
+    ]
+    for label, name, source, target in shares:
+        for op in ("add", "replace", "remove"):
+            _refused(
+                f"shares a line: {label}, {op}",
+                _edit_result(name, source, comment(target, op, "// x")),
+                f"'{target}' does not start its line (it shares the line with the "
+                "opening brace or other code)",
+            )
+
+    # A quoted key holding dots is a key.
+    dots = "const o = {\n  'x....y': 2,\n  ...base,\n};\n"
+    _exact(
+        "ts add: quoted key with four dots",
+        _edit_result("m.ts", dots, comment('o."x....y"', "add", "// c")),
+        dots.replace("  'x....y'", "  // c\n  'x....y'"),
+    )
+    _exact(
+        "ts remove: quoted key with four dots",
+        _edit_result(
+            "m.ts",
+            dots.replace("  'x....y'", "  // c\n  'x....y'"),
+            comment('o."x....y"', "remove"),
+        ),
+        dots,
+    )
+
+    # A miss keeps the wording of every other target not found.
+    for label, name, source, target in [
+        ("ts: no such key", "m.ts", ts, "MODELS.google"),
+        ("ts: no such object", "m.ts", ts, "OTHER.anthropic"),
+        ("ts: key of a string value", "m.ts", ts, "MODELS.anthropic.x"),
+        (
+            "ts: the object alone is no entry",
+            "m.ts",
+            "export default {\n  a: 1,\n};\n",
+            "default",
+        ),
+        ("ts: not an object", "m.ts", "const o = [1, 2];\n", "o.a"),
+        (
+            "ts: a call is not entered",
+            "m.ts",
+            "export default define({\n  a: 1,\n});\n",
+            "default.a",
+        ),
+        (
+            "js: no such key",
+            "m.js",
+            "module.exports = {\n  a: 1,\n};\n",
+            "module.exports.b",
+        ),
+        (
+            "ts: a spread has no key",
+            "m.ts",
+            "const o = {\n  ...base,\n  a: 1,\n};\n",
+            "o....base",
+        ),
+        (
+            "py: a ** spread has no key",
+            "c.py",
+            "CONFIG = {\n    **base,\n    'a': 1,\n}\n",
+            "CONFIG.**base",
+        ),
+        ("py: no such key", "c.py", py, "CONFIG.nope"),
+        ("py: no such nested key", "c.py", py, "CONFIG.db.nope"),
+        ("py: not a dict", "c.py", "CONFIG = [1]\n", "CONFIG.a"),
+        ("py: a key of a plain value", "c.py", py, "CONFIG.port.x"),
+        (
+            "py: a dict inside a class is no module-level dict",
+            "c.py",
+            "class K:\n    D = {\n        'a': 1,\n    }\n",
+            "K.D.a",
+        ),
+    ]:
+        for op in ("add", "replace", "remove"):
+            result = _edit_result(name, source, comment(target, op, "// x"))
+            _refused(f"miss: {label}, {op}", result, f"Target '{target}' not found in ")
+
+    # A comment inside a JSON file has no place; the tools refuse it as before.
+    _refused(
+        "json file: unchanged refusal",
+        _edit_result("c.json", '{"a": {"b": 1}}\n', comment("a.b", "add", "// x")),
+        "edit_leading_comment is not supported for .json files",
     )
 
 
@@ -39346,7 +40538,9 @@ if __name__ == "__main__":
     test_feedback_jsonc_and_indent()
     test_feedback_index_paths()
     test_feedback_expression_bodies()
+    test_feedback_nested_targets()
     test_feedback_reexports()
+    test_feedback_entry_comments()
     test_feedback_js_arrays()
     test_feedback_config_outline()
 

@@ -7534,7 +7534,13 @@ class Applier:
         `operator==`, `operator bool`. Java fields are fields, and Ruby
         methods include `private def` ones and those in `class << self`. Go
         has its own listing (_list_symbols_go), and so do JSON, YAML and
-        TOML files, which list key paths (_list_config).
+        TOML files, which list key paths (_list_config). In Python and
+        JS/TS the functions nested in a function, method, class field or
+        `const` (one that a call initializes, `Layer.effect(Tag,
+        Effect.gen(function* () {...}))`) are listed under it as functions
+        at any depth, with the dotted name that targets them (`function
+        process.save`), but its local variables are not (_list_scope); an
+        anonymous `export default` arrow function is `function default`.
         """
         ext = self.parser.ext
         root = self.parser.tree.root_node
@@ -7591,7 +7597,12 @@ class Applier:
         return "\n".join(lines)
 
     def _list_scope(
-        self, scopes: list[tuple[Node, bool]], prefix: str, depth: int, out: list[str]
+        self,
+        scopes: list[tuple[Node, bool]],
+        prefix: str,
+        depth: int,
+        out: list[str],
+        local: bool = False,
     ) -> None:
         """
         Append to `out` the list_symbols entries for the symbols that the
@@ -7619,7 +7630,11 @@ class Applier:
         name targets the first. A namespace opened more than
         once in a scope, or merged with a TS class, function or enum, is
         listed once, as what its name targets, with the members of all of
-        its blocks (TreeSitterParser.merged_containers).
+        its blocks (TreeSitterParser.merged_containers). The scopes of
+        `local` are function bodies, or classes in them, which list only the
+        functions and methods in them and classes that hold some, no data;
+        the body of each function listed, a method's and a const's included
+        (_nested_bodies), is listed as one under its name (`A.m.inner`).
         """
         entries: list[tuple[str, str, Node, int, Node | None]] = [
             e
@@ -7686,15 +7701,41 @@ class Applier:
             first = self._symbol_span(node)[0]
             assert first is not None  # a symbol's span starts at a node
             line = first.start_point[0] + 1
-            out.append(f"{'  ' * depth}{kind} {label} (line {line})")
             if name in merged:
                 # Under the first entry of the name only (a TS interface
                 # merged with them too is listed apart, without them).
                 members = bodies.pop(name, [])
             else:
                 members = [(body, kind != "namespace")] if body is not None else []
+            inner: list[str] = []
             if members:
-                self._list_scope(members, f"{prefix}{name}.", depth + 1, out)
+                self._list_scope(members, f"{prefix}{name}.", depth + 1, inner, local)
+            # The functions nested in a function, method or const are listed
+            # under it (A.m.inner).
+            for block in self._nested_bodies(node, name):
+                self._list_scope(
+                    [(block, False)], f"{prefix}{name}.", depth + 1, inner, True
+                )
+            if local and (
+                kind not in ("function", "method", "class")
+                or (kind == "class" and not inner)
+            ):
+                continue
+            out.append(f"{'  ' * depth}{kind} {label} (line {line})")
+            out.extend(inner)
+
+    def _nested_bodies(self, node, name: str) -> list[Node]:
+        """The bodies of the functions that the list_symbols entry `name`,
+        found at `node`, holds nested functions in: its own, or those of the
+        functions among the arguments of the call that initializes a
+        `const` (TreeSitterParser.bound_functions). Empty in languages with
+        no nested targets."""
+        parser = self.parser
+        return [
+            block
+            for function in parser.bound_functions(node, name)
+            if (block := parser.function_block(function)) is not None
+        ]
 
     def _listed_names(
         self,
@@ -8394,6 +8435,11 @@ class Applier:
             raise ApplierError(f"Target '{target}' not found in {self.filepath}")
 
         func_node = self._callable(node, target)
+        via_call = False
+        if func_node.type in ("lexical_declaration", "variable_declaration"):
+            call_function = self._call_function(func_node, target)
+            via_call = call_function is not None
+            func_node = call_function or func_node
         if func_node.type in ("public_field_definition", "field_definition"):
             value = func_node.child_by_field_name("value")
             if (
@@ -8448,7 +8494,8 @@ class Applier:
             # key; a constant or a class field is a symbol of its own.
             tool = (
                 "replace_function"
-                if parent.type
+                if via_call
+                or parent.type
                 in (
                     "variable_declarator",
                     "public_field_definition",
@@ -8462,6 +8509,44 @@ class Applier:
                 f"the expression with replace_in_body, or rewrite it with {tool}"
             )
         return func_node, body
+
+    def _call_function(self, declaration, target: str):
+        """
+        For _get_function_body_node, the function whose body the body tools
+        edit for `declaration`, the `const`/`let`/`var` found for `target`
+        when it is initialized by a call (`const layer = Layer.effect(Tag,
+        Effect.gen(function* () {...}))`, `memo(function Home() {...})`): the
+        one function among the call's arguments (TreeSitterParser.call_functions).
+        None for a declaration that no call initializes, which has no body
+        block. A call with no function or several is refused.
+        """
+        parser = self.parser
+        leaf = parser.target_leaf(target)
+        called = any(
+            (value := decl.child_by_field_name("value")) is not None
+            and parser.unwrapped(value).type == "call_expression"
+            for decl in declaration.named_children
+            if decl.type == "variable_declarator"
+            and (name := decl.child_by_field_name("name")) is not None
+            and parser.node_text(name) == leaf
+        )
+        if not called:
+            return None
+        functions = parser.bound_functions(declaration, leaf)
+        if not functions:
+            raise ApplierError(
+                f"Could not find body block for target '{target}': it is a call with "
+                "no function argument"
+            )
+        if len(functions) > 1:
+            rows = [str(f.start_point[0] + 1) for f in functions]
+            lines = ", ".join(rows[:-1]) + " and " + rows[-1]
+            raise ApplierError(
+                f"'{target}' is a call with {len(functions)} function arguments "
+                f"(lines {lines}): target a named closure from list_symbols, or use "
+                "replace_function"
+            )
+        return functions[0]
 
     def _empty_method(self, func_node) -> bool:
         """Whether func_node is a Ruby method with an empty body (`def f`
@@ -13144,6 +13229,100 @@ class Applier:
             n += 1
         return n
 
+    def _find_entry_for_comment(self, target: str):
+        """
+        The entry a dotted comment target names when find_node_by_name finds
+        no symbol of that name, or None: in a JS/TS file the entry (pair,
+        shorthand property or method) of an object literal that a key path
+        reaches as the dict tools do (_js_root: a module-level
+        const/let/var, 'default' or 'module.exports', then nested objects);
+        in a Python file the pair of a module-level dict literal
+        (_find_python_entry). A spread element has no key, so no path names
+        it. An entry that does not start its line (it shares it with the
+        opening brace or code before it) is refused, as the comment line
+        above would belong to what the line starts with.
+        """
+        if self.parser.ext == ".py":
+            parts = _split_key_path(target)
+            if len(parts) < 2 or not all(parts):
+                return None
+            entry = self._find_python_entry(parts)
+        elif self.parser.ext in _JS_EXTS:
+            entry = self._find_js_entry_by_path(target)
+        else:
+            return None
+        if entry is None:
+            return None
+        if not self._starts_line(entry.start_byte):
+            raise ApplierError(
+                f"'{target}' does not start its line (it shares the line with the "
+                "opening brace or other code), so it has no leading comment of its "
+                "own; a comment line above it would belong to what the line starts "
+                "with. Edit the comment with your normal edit tool."
+            )
+        return entry
+
+    def _find_js_entry_by_path(self, target: str):
+        """The entry of a JS/TS object literal that the key path `target`
+        names (_find_entry_for_comment), or None."""
+        parts = _split_key_path(target)
+        if not all(parts) or len(parts) < 2:
+            return None
+        root = self._js_root(parts)
+        if root is None:
+            return None
+        node, used, _ = root
+        if used >= len(parts):
+            return None
+        # The objects the path goes through; its last part is an entry of
+        # the last one.
+        for key in parts[used:-1]:
+            if node.type != "object":
+                return None
+            entry = self._find_js_entry(node, key)
+            if entry is None or entry.type != "pair":
+                return None
+            node = self._unwrap_js_value(entry.child_by_field_name("value"))
+            if node is None:
+                return None
+        if node.type != "object":
+            return None
+        return self._find_js_entry(node, parts[-1])
+
+    def _find_python_entry(self, parts: list[str]):
+        """The pair of a module-level Python dict literal that the key path
+        `parts` names (_find_entry_for_comment), or None. The variable is
+        the longest prefix that names a module-level assignment of a dict
+        literal, as in _find_python_dict; each key after it is written as
+        the dict tools take it ('"db"'), or bare ('db') for a string key."""
+        n = len(parts) - 1
+        while n >= 1:
+            node = self.parser.find_node_by_name(".".join(parts[:n]))
+            if node is not None and node.type == "expression_statement":
+                break
+            n -= 1
+        else:
+            return None
+        if node.parent is None or node.parent.type != "module":
+            return None
+        try:
+            dict_node = self._find_python_literal(".".join(parts[:n]), "dictionary")
+        except ApplierError:
+            return None
+        for i in range(n, len(parts)):
+            key = parts[i]
+            last = i == len(parts) - 1
+            pair = self._find_python_pair(dict_node, key)
+            if pair is None and key[:1] not in "\"'":
+                pair = self._find_python_pair(dict_node, repr(key))
+            if pair is None or last:
+                return pair
+            value = pair.child_by_field_name("value")
+            if value is None or value.type != "dictionary":
+                return None
+            dict_node = value
+        return None
+
     def _find_symbol_for_comment(self, target: str):
         """
         Resolve a comment target. In YAML and TOML it is the whole key-value
@@ -13156,7 +13335,9 @@ class Applier:
         In source files it is the first node of the symbol find_node_by_name
         finds (_symbol_unit), so the comment goes above its decorators, a
         JS/TS `export` and a C++ `template <...>`; a symbol that does not
-        start its line is refused the same way.
+        start its line is refused the same way. A name it does not find
+        may be an entry of an object or dict literal
+        (_find_entry_for_comment).
         """
         if self.parser.ext in (".yml", ".yaml", ".toml"):
             node = self._find_config_pair_by_path(target)
@@ -13172,7 +13353,7 @@ class Applier:
             return node
         node = self.parser.find_node_by_name(target)
         if node is None:
-            return None
+            return self._find_entry_for_comment(target)
         first, last = self._symbol_unit(node)
         if self._line_sharing(first, last)[0]:
             raise ApplierError(

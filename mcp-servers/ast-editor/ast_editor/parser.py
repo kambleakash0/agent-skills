@@ -28,9 +28,11 @@ TS_EXTS = (".ts", ".tsx", ".mts", ".cts")
 JS_EXTS = (".js", ".jsx", ".mjs", ".cjs", *TS_EXTS)
 
 # The anonymous value of `export default function () {}` / `export default
-# class {}`, named `default`, counts as this kind of declaration.
+# () => {}` / `export default class {}`, named `default`, counts as this kind
+# of declaration.
 DEFAULT_EXPORT_KINDS = {
     "function_expression": "function_declaration",
+    "arrow_function": "arrow_function",
     "class": "class_declaration",
 }
 
@@ -119,6 +121,40 @@ _JS_FUNCTIONS = (
     "function_signature",
     "method_signature",
     "abstract_method_signature",
+)
+
+# The nodes that scope_path names the scopes of nested functions by, and the
+# functions among them (_FUNCTION_SCOPES); the expressions that wrap one
+# (TreeSitterParser.unwrapped); the JS/TS function declarations (nested ones are
+# looked for among them).
+_NAMED_SCOPES = (
+    "function_definition",
+    "class_definition",
+    "function_declaration",
+    "generator_function_declaration",
+    "method_definition",
+    "class_declaration",
+    "abstract_class_declaration",
+    "internal_module",
+    "module",
+)
+_FUNCTION_SCOPES = (
+    "function_definition",
+    "function_declaration",
+    "generator_function_declaration",
+    "method_definition",
+)
+_FUNCTION_DECLARATIONS = (
+    "function_declaration",
+    "generator_function_declaration",
+    "method_definition",
+)
+_EXPRESSION_WRAPPERS = (
+    "await_expression",
+    "as_expression",
+    "satisfies_expression",
+    "parenthesized_expression",
+    "non_null_expression",
 )
 
 # The names of a C++ class or namespace declared with its scope (`struct
@@ -1058,6 +1094,12 @@ class TreeSitterParser:
             stored in composite-literal fields (`cmd.RunE`).
           - JS/TS: Var.Field for arrow_function / function_expression values
             of object-literal properties (`app.handler`).
+          - Python and JS/TS: function.nested for a function nested in a
+            function, method or `const` (`process.save`, `A.m.inner`,
+            `layer.loadInstanceState`), searched when no class path finds
+            the target (_search_tree_dotted). A bare name that several
+            nested functions share, and no symbol of the top level, is
+            refused (_refuse_nested_ambiguity).
         JS/TS exported declarations are found by their own names (the
         declaration inside the export statement is returned); an anonymous
         `export default function/class` is named `default`. Generator
@@ -1116,12 +1158,21 @@ class TreeSitterParser:
                     found = self._find_go_closure_in_var(first, second)
                 if found is not None:
                     return found
-        return self._search_tree_dotted(
+        node = self._search_tree_dotted(
             self.tree.root_node,
             target,
             class_types,
             class_types + func_types + var_types,
+            functions=True,
         )
+        if (
+            node is not None
+            and len(target.parts) == 1
+            and target.keyword is None
+            and target.params is None
+        ):
+            self._refuse_nested_ambiguity(node, target.names[-1])
+        return node
 
     def find_container(self, target_name: str) -> Node | None:
         """
@@ -1170,6 +1221,7 @@ class TreeSitterParser:
         target: Target,
         class_types: list[str],
         types: list[str],
+        functions: bool = False,
     ) -> Node | None:
         """
         The node for the dotted `target` under `root`: each part but the last
@@ -1184,8 +1236,41 @@ class TreeSitterParser:
         one name (a struct and a typedef of its name, a Ruby class reopened),
         the first of the lowest definition_rank is searched first, then the
         others, so that the members of each are found.
+        With `functions`, a target that no class path finds is searched again
+        in Python and JS/TS with the functions among its containers, so that
+        a nested function (`process.save`, `A.m.inner`) and a function in a
+        const bound to a call (`layer.loadInstanceState`) are found
+        (scope_types). add_method and add_field leave it off: their
+        containers are classes.
         """
-        return self._search_from([root], target, 0, class_types, types)
+        node = self._search_from([root], target, 0, class_types, types, class_types)
+        if node is None and functions and len(target.parts) > 1:
+            scopes = self.scope_types(class_types)
+            if scopes != class_types:
+                node = self._search_from([root], target, 0, class_types, types, scopes)
+        return node
+
+    def scope_types(self, class_types: list[str]) -> list[str]:
+        """The node types of the declarations that hold nested functions, as
+        a dotted target's containers: the class_types and, in Python and
+        JS/TS, the functions with a body, the `const`/`let`/`var` that may
+        bind one (`const f = () => {}`, `const layer = Layer.effect(...)`)
+        and the class fields (`handler = () => {}`). The class_types alone
+        elsewhere."""
+        if self.ext == ".py":
+            return class_types + ["function_definition", "decorated_definition"]
+        if self.ext in JS_EXTS:
+            return class_types + [
+                "function_declaration",
+                "generator_function_declaration",
+                "method_definition",
+                "arrow_function",
+                "lexical_declaration",
+                "variable_declaration",
+                "public_field_definition",
+                "field_definition",
+            ]
+        return class_types
 
     def _search_from(
         self,
@@ -1194,8 +1279,10 @@ class TreeSitterParser:
         i: int,
         class_types: list[str],
         types: list[str],
+        scopes: list[str],
     ) -> Node | None:
-        """_search_tree_dotted from part i of `target` on, in `containers`."""
+        """_search_tree_dotted from part i of `target` on, in `containers`;
+        a part before the last is a declaration of one of the `scopes`."""
         if i == len(target.parts) - 1:
             found = [
                 c
@@ -1205,17 +1292,18 @@ class TreeSitterParser:
             if len(containers) > 1:
                 # The blocks of a namespace opened again: a declaration in
                 # one of them, rather than one nested deeper in another.
-                scopes = containers + [
+                scopes_of = containers + [
                     block.child_by_field_name("body") for block in containers
                 ]
-                own = [c for c in found if self._scope(c.node) in scopes]
+                own = [c for c in found if self._scope(c.node) in scopes_of]
                 found = own or found
             return self.select(found, target)
         part = target.parts[i]
         found = [
             c
             for container in containers
-            for c in self.candidates(container, part, class_types)
+            for c in self.candidates(container, part, scopes)
+            if self._holds_functions(c.node, part, class_types)
         ]
         searched: list[Node] = []
         for candidate in sorted(found, key=lambda c: (c.rank, c.node.start_byte)):
@@ -1223,10 +1311,59 @@ class TreeSitterParser:
                 continue
             blocks = self.merged_containers(candidate.node, part, class_types)
             searched.extend(blocks)
-            node = self._search_from(blocks, target, i + 1, class_types, types)
+            blocks = [self._inner(block, part) for block in blocks]
+            node = self._search_from(blocks, target, i + 1, class_types, types, scopes)
             if node is not None:
                 return node
         return None
+
+    def _holds_functions(self, node: Node, name: str, class_types: list[str]) -> bool:
+        """Whether the declaration `node` of `name` may be a container of a
+        dotted target: a class or other class_types declaration, or one that
+        binds a function (bound_functions). A `const` or class field of an
+        object, array or plain value is not: its members are keys, not
+        nested functions (`CONFIG.port`), and a local of a method must not
+        answer for it."""
+        if node.type in class_types or node.type not in (
+            "lexical_declaration",
+            "variable_declaration",
+            "public_field_definition",
+            "field_definition",
+        ):
+            return True
+        return bool(self.bound_functions(node, name))
+
+    def _inner(self, node: Node, name: str) -> Node:
+        """The node that holds the nested functions of `node`, the container
+        that the part `name` of a dotted target found: the function_definition
+        inside a Python decorated_definition, which must not find itself, and
+        the variable_declarator of `name` in a JS/TS `const`/`let`/`var`,
+        which may declare others (`a = f(() => {}), b = g(() => {})`);
+        else `node`."""
+        node = self._definition(node)
+        if node.type in ("lexical_declaration", "variable_declaration"):
+            return next(
+                (
+                    c
+                    for c in node.named_children
+                    if c.type == "variable_declarator"
+                    and (declared := c.child_by_field_name("name")) is not None
+                    and self.node_text(declared) == name
+                ),
+                node,
+            )
+        return node
+
+    @staticmethod
+    def _definition(node: Node) -> Node:
+        """The function_definition inside a Python decorated_definition, else
+        `node`."""
+        if node.type == "decorated_definition":
+            return next(
+                (c for c in node.named_children if c.type == "function_definition"),
+                node,
+            )
+        return node
 
     def merged_containers(
         self, found: Node, name: str, class_types: list[str]
@@ -2062,9 +2199,9 @@ class TreeSitterParser:
         )
 
     def anonymous_default_export(self, node: Node) -> Node | None:
-        """For a JS/TS `export default function () {}` or `export default
-        class {}` statement, the anonymous function_expression or class it
-        exports, which list_symbols lists and the tools target as `default`
+        """For a JS/TS `export default function () {}`, `export default () =>
+        {}` or `export default class {}` statement, the anonymous
+        function_expression, arrow_function or class it exports, which list_symbols lists and the tools target as `default`
         (a reserved word, so no declaration can have that name). None for any
         other node, including named default exports, which keep their names."""
         if node.type != "export_statement" or self.ext not in JS_EXTS:
@@ -3372,6 +3509,261 @@ class TreeSitterParser:
                 else None
             )
         return None
+
+    def bound_functions(self, node: Node, name: str | None = None) -> list[Node]:
+        """
+        The functions whose bodies hold the nested functions of `node`, a
+        declaration that a target finds, in document order: a Python
+        function, a JS/TS function declaration, generator or method, an
+        anonymous `export default` function or arrow function, the
+        function a class field holds (`handler = () => {}`), and for a
+        `const`/`let`/`var` the function bound to `name` (the only name it
+        declares when None): an arrow function or function expression
+        (js_bound_function), or the functions among the arguments of a call
+        that initializes it (call_functions). [] for anything else.
+        """
+        if self.ext == ".py":
+            node = self._definition(node)
+            return [node] if node.type == "function_definition" else []
+        if self.ext not in JS_EXTS:
+            return []
+        if node.type in _FUNCTION_DECLARATIONS or node.type in JS_FUNCTION_VALUES:
+            return [node]
+        if node.type in ("public_field_definition", "field_definition"):
+            value = node.child_by_field_name("value")
+            return (
+                [value]
+                if value is not None and value.type in JS_FUNCTION_VALUES
+                else []
+            )
+        if node.type not in ("lexical_declaration", "variable_declaration"):
+            return []
+        declarators = [
+            c for c in node.named_children if c.type == "variable_declarator"
+        ]
+        if name is None and len(declarators) == 1:
+            only = declarators[0].child_by_field_name("name")
+            name = self.node_text(only) if only is not None else None
+        found: list[Node] = []
+        for decl in declarators:
+            declared = decl.child_by_field_name("name")
+            value = decl.child_by_field_name("value")
+            if declared is None or value is None or self.node_text(declared) != name:
+                continue
+            if value.type in JS_FUNCTION_VALUES:
+                found.append(value)
+            else:
+                found.extend(self.call_functions(value))
+        return found
+
+    def call_functions(self, value: Node) -> list[Node]:
+        """
+        The functions among the arguments of the call that a `const`'s
+        `value` is, in document order: those of its nested calls (`Layer.effect(Tag,
+        Effect.gen(function* () {...}))`) and of the calls in its callee chain
+        (`a.b(f).c(g)`) too, however the value is wrapped in `await`, `as`,
+        `satisfies` and parentheses. A function that holds others (a
+        callback's own calls) is one function; a callee, an object or array
+        argument and a value that is no call have none.
+        """
+        found: list[Node] = []
+
+        def visit(node: Node) -> None:
+            node = self.unwrapped(node)
+            if node.type in JS_FUNCTION_VALUES:
+                found.append(node)
+                return
+            if node.type != "call_expression":
+                return
+            arguments = node.child_by_field_name("arguments")
+            if arguments is not None and arguments.type == "arguments":
+                for argument in arguments.named_children:
+                    visit(argument)
+            callee = node.child_by_field_name("function")
+            callee = self.unwrapped(callee) if callee is not None else None
+            while callee is not None and callee.type == "member_expression":
+                owner = callee.child_by_field_name("object")
+                callee = self.unwrapped(owner) if owner is not None else None
+            if callee is not None and callee.type == "call_expression":
+                visit(callee)
+
+        if self.unwrapped(value).type == "call_expression":
+            visit(value)
+        return sorted(found, key=lambda f: f.start_byte)
+
+    @staticmethod
+    def unwrapped(node: Node) -> Node:
+        """`node` without the `await`, `as`, `satisfies`, non-null `!` and
+        parentheses around an expression."""
+        while node.type in _EXPRESSION_WRAPPERS and node.named_children:
+            node = node.named_children[0]
+        return node
+
+    @staticmethod
+    def function_block(function: Node) -> Node | None:
+        """The block of statements that is the body of `function`, or None
+        for an expression body (`() => x`) or no body."""
+        body = function.child_by_field_name("body")
+        if body is not None and body.type in ("block", "statement_block"):
+            return body
+        return None
+
+    def scope_path(self, node: Node) -> tuple[list[str], bool] | None:
+        """
+        The names of the scopes that hold `node`, outermost first, as the
+        dotted target of the nested function `node` declares is written, and
+        whether one of them is a function: the functions, methods, classes
+        and namespaces around it, a function or class expression standing
+        for the `const` or class field it is bound to (through the calls
+        that wrap it, call_functions) or for `default` when it is exported
+        as such. None when an anonymous function (a callback of a call that
+        binds nothing, a function in an object literal) holds it, which no
+        target names.
+        """
+        parts: list[str] = []
+        nested = False
+        cur = node.parent
+        # The root of the file holds everything and has no name.
+        while cur is not None and cur.parent is not None:
+            kind = cur.type
+            if kind in _NAMED_SCOPES or kind in JS_FUNCTION_VALUES or kind == "class":
+                if kind in _NAMED_SCOPES:
+                    name_node = cur.child_by_field_name("name")
+                    named = name_node is not None and name_node.type in (
+                        "identifier",
+                        "property_identifier",
+                        "type_identifier",
+                        "nested_identifier",
+                    )
+                    if not named or name_node is None:
+                        return None
+                    parts.append(self.node_text(name_node))
+                else:
+                    owner = self._owner(cur)
+                    if owner is None:
+                        return None
+                    parts.append(owner[0])
+                    cur = owner[1]
+                nested = (
+                    nested or kind in _FUNCTION_SCOPES or kind in JS_FUNCTION_VALUES
+                )
+            cur = cur.parent
+        return parts[::-1], nested
+
+    def _owner(self, value: Node) -> tuple[str, Node] | None:
+        """For a function or class expression `value`, the name that targets
+        know it by and the node that gives it: the `const` it initializes,
+        also through the calls and wrappers around it (`memo(function () {})`),
+        the class field that holds it, or `default` for `export default`.
+        None for an anonymous one."""
+        child, parent = value, value.parent
+        called = False
+        while parent is not None:
+            kind = parent.type
+            if (
+                kind == "variable_declarator"
+                and parent.child_by_field_name("value") == child
+            ):
+                name = parent.child_by_field_name("name")
+                if name is None or name.type != "identifier":
+                    return None
+                return self.node_text(name), parent
+            if kind in ("public_field_definition", "field_definition"):
+                names = [
+                    n
+                    for n in self.declared_names(parent)
+                    if n.type in ("property_identifier", "private_property_identifier")
+                ]
+                if names and parent.child_by_field_name("value") == child:
+                    return self.node_text(names[0]), parent
+                return None
+            if kind == "export_statement":
+                # `export default memo(function () {})` is no anonymous
+                # default function: no target `default` reaches it.
+                if (
+                    not called
+                    and child == parent.child_by_field_name("value")
+                    and any(c.type == "default" for c in parent.children)
+                ):
+                    return "default", parent
+                return None
+            if kind in _EXPRESSION_WRAPPERS or kind in (
+                "arguments",
+                "call_expression",
+                "member_expression",
+            ):
+                called = called or kind in ("arguments", "call_expression")
+                child, parent = parent, parent.parent
+                continue
+            return None
+        return None
+
+    def nested_path(self, node: Node, name: str) -> str | None:
+        """The dotted target of `node`, a declaration of `name` that is a
+        function nested in other functions (not one at the top level of its
+        file or of a class there), or None if it is none, or an anonymous
+        function holds it (scope_path)."""
+        if not self.bound_functions(node, name) or node.type in (
+            "public_field_definition",
+            "field_definition",
+        ):
+            return None
+        found = self.scope_path(self._definition(node))
+        if found is None or not found[1]:
+            return None
+        return ".".join(found[0] + [name])
+
+    def _refuse_nested_ambiguity(self, node: Node, name: str) -> None:
+        """
+        Refuse the bare `name` when `node`, what it finds, is a nested
+        function and so are others of that name in other scopes (`save` of
+        `process` and of `other`): the target is then the dotted name of one
+        of them. A name that finds a symbol of the top level, a class member
+        or one nested function stays as it is, and so does a name some
+        anonymous function holds.
+        """
+        if self.ext != ".py" and self.ext not in JS_EXTS:
+            return
+        first = self.nested_path(node, name)
+        if first is None:
+            return
+        types = (
+            ("function_definition",)
+            if self.ext == ".py"
+            else _FUNCTION_DECLARATIONS
+            + ("lexical_declaration", "variable_declaration")
+        )
+        paths: dict[str, Node] = {}
+        stack = [self.tree.root_node]
+        while stack:
+            curr = stack.pop()
+            if curr.type in types and self.declared_name(curr, name) is not None:
+                path = self.nested_path(curr, name)
+                # Only a name that finds the function again is one to offer.
+                reached = self.find_node_by_name(path) if path is not None else None
+                if (
+                    path is not None
+                    and reached is not None
+                    and self._definition(reached) == self._definition(curr)
+                    and (path not in paths or curr.start_byte < paths[path].start_byte)
+                ):
+                    paths[path] = curr
+            stack.extend(curr.named_children)
+        if len(paths) < 2:
+            return
+        labels = []
+        for path, curr in sorted(paths.items(), key=lambda p: p[1].start_byte):
+            top = (
+                curr.parent
+                if curr.parent is not None
+                and curr.parent.type == "decorated_definition"
+                else curr
+            )
+            labels.append(f"{path} (line {top.start_point[0] + 1})")
+        listing = ", ".join(labels[:-1]) + " and " + labels[-1]
+        raise ApplierError(
+            f"'{name}' matches nested functions {listing}: use the dotted name"
+        )
 
     def go_bound_function(self, node: Node, name: str) -> Node | None:
         """For a Go `var` spec, the func literal it gives `name` (`var f =

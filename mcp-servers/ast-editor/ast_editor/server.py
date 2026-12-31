@@ -1070,9 +1070,12 @@ def list_symbols(file_path: FilePath) -> str:
     targets `struct stat`). Kinds include function, method, class, struct,
     enum, interface, namespace, type, macro, field, variable and constant;
     a Go `var x = func(...) {...}`, listed as a variable, also takes the
-    body, parameter and signature tools. A name with a prototype or
-    forward declaration is listed once, at its definition. A config file
-    lists key paths (object, array, key). Read-only.
+    body, parameter and signature tools. Nested functions are listed
+    under their function (`process.save`); a const that a call
+    initializes takes the body tools if the call has one function
+    argument. A name with a prototype or forward declaration is listed
+    once, at its definition. A config file lists key paths (object,
+    array, key). Read-only.
 
     Use this when: before editing a file, to get exact target names.
     Don't use this when: you already know the target (read_symbol reads
@@ -1513,8 +1516,9 @@ def edit_leading_comment(
         str,
         Field(
             description="Symbol name as list_symbols lists it, dotted for "
-            "nesting ('LRUCache.get'), or a YAML/TOML key path from the top "
-            "level or TOML [table] name ('tool.uv')."
+            "nesting ('LRUCache.get'), an object or dict entry ('CONFIG.port'), "
+            "or a YAML/TOML key path from the top level or TOML [table] "
+            "name ('tool.uv')."
         ),
     ],
     op: Annotated[
