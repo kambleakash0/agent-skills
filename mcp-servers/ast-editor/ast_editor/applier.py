@@ -667,11 +667,21 @@ class Applier:
         indentation (Python reads a form feed there as a page break)."""
         return line[: len(line) - len(line.lstrip(" \t"))]
 
+    def _first_indent(self, lines: list[str]) -> str:
+        """The indentation of the first line of caller content `lines` that
+        is not blank, which the content's other lines are read against: a
+        content that starts with blank lines (`\\n    x()`) is indented as
+        its first line of code. Content of blank lines only has its first
+        line's, as before."""
+        first = next((line for line in lines if line.strip()), lines[0])
+        return self._get_indent(first)
+
     def _reindent(self, content_lines: list[str], target_indent: str) -> list[str]:
         """
-        content_lines with the indentation of the first one changed to
+        content_lines with the indentation of the first line of code
+        (_first_indent: blank lines before it do not count) changed to
         target_indent, and the same change made to every line that starts
-        with it; a line indented less than the first gets target_indent in
+        with it; a line indented less than that gets target_indent in
         place of its own. Blank lines stay as they are, and so do the lines
         that start inside a multi-line string literal of the content
         (_literal_rows), which are part of its value. Those of a literal
@@ -682,7 +692,7 @@ class Applier:
         """
         if not content_lines:
             return content_lines
-        old_indent = self._get_indent(content_lines[0])
+        old_indent = self._first_indent(content_lines)
         result = []
         for line in content_lines:
             if not line.strip():
@@ -725,7 +735,7 @@ class Applier:
         if ext == ".py":
             # Python parses only from column 0, and where a string ends does
             # not depend on how its lines are indented.
-            old = self._get_indent(lines[0])
+            old = self._first_indent(lines)
             lines = [line.removeprefix(old) for line in lines]
         root = self.parser.parse("\n".join(lines).encode("utf-8")).root_node
         literals, openers, documents, stack = [], [], [], [root]
@@ -1619,7 +1629,7 @@ class Applier:
         content_lines = self._tabbed(
             content_lines, original_indent, range(start_line, end_line)
         )
-        if content_lines and self._get_indent(content_lines[0]) != original_indent:
+        if content_lines and self._first_indent(content_lines) != original_indent:
             content_lines = self._reindent(content_lines, original_indent)
         # The `;` or `,` after the symbol on its last line (JS's `class A {};`)
         # is not part of it, so it stays unless the content ends with it.
@@ -1741,7 +1751,7 @@ class Applier:
         if not rows:
             return False
         if self.parser.ext == ".py":
-            old = self._get_indent(lines[0])
+            old = self._first_indent(lines)
             lines = [line.removeprefix(old) for line in lines]
         row = rows[-1]
         column = len(lines[row].rstrip().encode("utf-8")) - 1
@@ -1791,7 +1801,7 @@ class Applier:
             lines, indent, range(first.start_point[0], last.end_point[0] + 1)
         )
         if lines:
-            if self._get_indent(lines[0]) != indent:
+            if self._first_indent(lines) != indent:
                 lines = self._reindent(lines, indent)
             lines[0] = lines[0].removeprefix(indent)
         text = "\n".join(lines).rstrip(" \t").encode("utf-8")
@@ -6293,8 +6303,8 @@ class Applier:
 
     def _tab_indent(self, lines: list[str], extra=None) -> list[str]:
         """
-        `lines` with the indentation they have beyond their first line's
-        written in tabs: one per indentation step of the content (the
+        `lines` with the indentation they have beyond their first line of
+        code's written in tabs: one per indentation step of the content (the
         smallest such indentation it has), any spaces left over kept. Lines
         indented less than the first, the lines that start inside a
         multi-line string literal (_literal_rows), and content that already
@@ -6306,8 +6316,7 @@ class Applier:
         bracket that code follows on its line. `extra` adds the lines that
         start inside a string of the file (_context_literals).
         """
-        first = lines[0]
-        base = first[: len(first) - len(first.lstrip(" \t"))]
+        base = self._first_indent(lines)
         literals = self._literal_rows(lines) + (extra or [])
         literal = {i for rows, _ in literals for i in rows}
         extra = []
@@ -6362,7 +6371,7 @@ class Applier:
         if ext in _CONFIG_EXTS or len(lines) < 2:
             return {}
         if ext == ".py":
-            old = self._get_indent(lines[0])
+            old = self._first_indent(lines)
             lines = [line.removeprefix(old) for line in lines]
         root = self.parser.parse("\n".join(lines).encode("utf-8")).root_node
         # One walk down the tree (a node's parent is slow to get): the
@@ -7681,27 +7690,45 @@ class Applier:
             f"'{target}' is {self._symbol_kind(node, target)}, {reason}; read it with {hint}"
         )
 
-    def _get_function_body_node(self, target: str, empty_ok: bool = False):
+    def _get_function_body_node(
+        self, target: str, empty_ok: bool = False, expression_ok: bool = False
+    ):
         """Resolve target to (function node, body block node): the
         block/statement_block/compound_statement/body_statement/constructor_body
-        of the function (see _callable). An arrow function whose body is an
-        expression (`() => x`) has no block, and is refused, as is a Ruby
-        endless method (`def f = x`). An empty Ruby method (_empty_method)
-        has no body node either: with `empty_ok` the body is None, else it
-        is refused, as there is nothing in it to match."""
+        of the function (see _callable), or of the arrow function or function
+        expression a JS/TS class field holds (`handler = (e) => {}`). A
+        function whose body is an expression, an arrow function
+        (`() => x`) or a Ruby endless method (`def f = x`), has no block: it
+        is refused, unless `expression_ok`, when its body is the expression
+        node (the tools that match a snippet in a body work on one). An empty
+        Ruby method (_empty_method) has no body node either: with `empty_ok`
+        the body is None, else it is refused, as there is nothing in it to
+        match."""
         node = self.parser.find_node_by_name(target)
         if not node:
             raise ApplierError(f"Target '{target}' not found in {self.filepath}")
 
         func_node = self._callable(node, target)
+        if func_node.type in ("public_field_definition", "field_definition"):
+            value = func_node.child_by_field_name("value")
+            if (
+                self.parser.ext in _JS_EXTS
+                and value is not None
+                and value.type in JS_FUNCTION_VALUES
+            ):
+                func_node = value
         if (
             self.parser.ext == ".rb"
             and func_node.type in ("method", "singleton_method")
             and func_node.children[-1].type != "end"
         ):
+            expression = func_node.child_by_field_name("body")
+            if expression_ok and expression is not None:
+                return func_node, expression
             raise ApplierError(
                 f"'{target}' is an endless method (`def name = expression`), not a body "
-                "of statements; rewrite it with replace_function"
+                "of statements: edit part of the expression with replace_in_body, or "
+                "rewrite it with replace_function"
             )
 
         body = func_node.child_by_field_name("body")
@@ -7725,18 +7752,29 @@ class Applier:
             )
         if body is None:
             raise ApplierError(f"Could not find body block for target '{target}'")
-        if func_node.type == "arrow_function" and body.type != "statement_block":
+        if (
+            func_node.type == "arrow_function"
+            and body.type != "statement_block"
+            and not expression_ok
+        ):
             parent = func_node.parent
             assert parent is not None
+            # replace_value keeps the name of an object-literal closure's
+            # key; a constant or a class field is a symbol of its own.
             tool = (
                 "replace_function"
-                if parent.type == "variable_declarator"
+                if parent.type
+                in (
+                    "variable_declarator",
+                    "public_field_definition",
+                    "field_definition",
+                )
                 else "replace_value"
             )
             raise ApplierError(
                 f"'{target}' is an arrow function with an expression body "
-                f"(`(...) => expression`), not a block of statements; rewrite it "
-                f"with {tool}"
+                f"(`(...) => expression`), not a block of statements: edit part of "
+                f"the expression with replace_in_body, or rewrite it with {tool}"
             )
         return func_node, body
 
@@ -7880,7 +7918,7 @@ class Applier:
         Raises if the snippet is not found, or if it matches more than one
         place (include more context to disambiguate).
         """
-        _func_node, body = self._get_function_body_node(target)
+        _func_node, body = self._get_function_body_node(target, expression_ok=True)
         return self._replace_in_body_bytes(body, old_snippet, new_snippet, target)
 
     def delete_in_body(self, target: str, snippet: str) -> str:
@@ -7890,7 +7928,7 @@ class Applier:
         Scoped to the target's body. Raises if not found or if the snippet
         matches more than one place -- include more context to disambiguate.
         """
-        _func_node, body = self._get_function_body_node(target)
+        _func_node, body = self._get_function_body_node(target, expression_ok=True)
         return self._replace_in_body_bytes(body, snippet, "", target)
 
     def insert_in_body(
@@ -8011,11 +8049,34 @@ class Applier:
                 text,
                 other,
             )
-        self._write_bytes(
-            source_bytes[:start] + text.encode("utf-8") + source_bytes[end:],
-            (start, end),
-        )
+        new_bytes = source_bytes[:start] + text.encode("utf-8") + source_bytes[end:]
+        if self._is_endless_expression(body_node):
+            self._keep_endless_end(body_node.parent, new_bytes, target)
+        self._write_bytes(new_bytes, (start, end))
         return "Update successful"
+
+    def _keep_endless_end(self, method, new_bytes: bytes, target: str) -> None:
+        """Refuse an edit after which a Ruby endless method `method` reaches
+        further than it did, as it does when it is left without an
+        expression: the next `def` is read as the expression, and the file
+        still parses."""
+        delta = len(new_bytes) - len(self.parser.source_bytes)
+        root = self.parser.parse(new_bytes).root_node
+        node = root.descendant_for_byte_range(method.start_byte, method.start_byte)
+        while node is not None and not (
+            node.type == method.type and node.start_byte == method.start_byte
+        ):
+            node = node.parent
+        if (
+            node is None
+            or node.child_by_field_name("body") is None
+            or node.end_byte > method.end_byte + delta
+        ):
+            raise ApplierError(
+                f"The edit would leave the endless method '{target}' without its expression, "
+                "and the next line would be read as one. Keep an expression in it, or delete "
+                "the method with delete_symbol."
+            )
 
     def _carried_indent(self, start, end, old_snippet, given):
         """The indentation an exact match that starts its line took with it,
@@ -8223,11 +8284,208 @@ class Applier:
                 "edges of identifiers, numbers, keywords and operators (in strings and comments, "
                 "of words); include the whole token."
             )
-        raise ApplierError(
+        message = (
             f"{noun} not found in body of '{target}'. Check whitespace and indentation: the text "
             "must match the body exactly, or as whole lines with the same indentation added to or "
             "removed from each of them (tabs and spaces differ)."
         )
+        hint = self._near_miss(needle, body_start, body_end)
+        raise ApplierError(f"{message} {hint}" if hint else message)
+
+    def _near_miss(self, needle: bytes, body_start: int, body_end: int) -> str:
+        """
+        What the body has where a snippet that is not in it (_find_snippet)
+        nearly is, for the refusal, or '' for nothing: the first of
+
+        - the same code with other whitespace or line breaks: the lines it
+          is on (the first place's file lines echoed, at most 12);
+        - the lines of the snippet that agree with the lines of the body
+          from one line on, up to the first that differs;
+        - the body line closest to the snippet's first line.
+
+        Lines are the file's whole lines, even for a body that starts or
+        ends inside one, and compared without their surrounding whitespace.
+        The hint is only help: any error in finding it gives ''.
+        """
+        try:
+            source_bytes = self.parser.source_bytes
+            # The file's lines the body is on, as text; (s, e) is the body
+            # in that text, in characters.
+            line_start = source_bytes.rfind(b"\n", 0, body_start) + 1
+            line_end = source_bytes.find(b"\n", max(body_end - 1, body_start))
+            if line_end == -1:
+                line_end = len(source_bytes)
+            text = source_bytes[line_start : max(line_end, body_end)].decode("utf-8")
+            s = len(source_bytes[line_start:body_start].decode("utf-8"))
+            e = s + len(source_bytes[body_start:body_end].decode("utf-8"))
+            first_row = source_bytes.count(b"\n", 0, line_start) + 1
+            lines = text.split("\n")
+            starts = list(
+                itertools.accumulate((len(line) + 1 for line in lines[:-1]), initial=0)
+            )
+
+            def row_of(at: int) -> int:
+                return bisect.bisect_right(starts, at) - 1
+
+            snippet = needle.decode("utf-8")
+            hint = self._same_code_hint(text, s, e, snippet, lines, row_of, first_row)
+            if not hint:
+                last = row_of(max(s, e - 1))
+                body_lines = [
+                    (first_row + k, lines[k].strip())
+                    for k in range(row_of(s), last + 1)
+                    if lines[k].strip()
+                ]
+                snippet_lines = [
+                    (k + 1, line.strip()) for k, line in enumerate(snippet.split("\n"))
+                ]
+                hint = self._aligned_lines_hint(snippet_lines, body_lines)
+                hint = hint or self._closest_line_hint(snippet_lines, body_lines)
+            return hint
+        except (ValueError, IndexError, KeyError, TypeError, AttributeError):
+            return ""
+
+    @staticmethod
+    def _shorten(line: str, limit: int = 160) -> str:
+        """The line, cut to about `limit` characters with '...'."""
+        return line if len(line) <= limit else line[: limit - 3] + "..."
+
+    def _same_code_hint(
+        self, text: str, s: int, e: int, snippet: str, lines, row_of, first_row: int
+    ) -> str:
+        """
+        The hint of _near_miss for a snippet that is in the body of `text`
+        (the characters [s, e)) when all whitespace is left out of both,
+        or ''. A match must not start or end inside a word: `x = 1` is not
+        in `max = 10`.
+        """
+        want = "".join(snippet.split())
+        if not want:
+            return ""
+
+        def is_word(char: str) -> bool:
+            return char.isalnum() or char == "_"
+
+        # Where the snippet has whitespace between two word characters
+        # (`a b`, not `a(b`): the text there must have some too, and where
+        # it has none the text must have none, or the code differs.
+        gaps: set[int] = set()
+        seen = 0
+        for part in snippet.split():
+            seen += len(part)
+            gaps.add(seen - 1)
+
+        def same_words(found: int, kept: list[int]) -> bool:
+            for i in range(len(want) - 1):
+                if is_word(want[i]) and is_word(want[i + 1]):
+                    apart = kept[found + i + 1] - kept[found + i] > 1
+                    if apart != (i in gaps):
+                        return False
+            return True
+
+        kept = [at for at in range(s, e) if not text[at].isspace()]
+        flat = "".join(text[at] for at in kept)
+        places: list[tuple[int, int]] = []
+        work = 0
+        found = flat.find(want)
+        while found != -1 and len(places) <= 3:
+            stop = found + len(want)
+            # The characters next to the match in the text, not in `flat`,
+            # where a word may have lost the space that ends it.
+            before = text[kept[found] - 1] if kept[found] > s else " "
+            after = text[kept[stop - 1] + 1] if kept[stop - 1] + 1 < e else " "
+            splits = (is_word(want[0]) and is_word(before)) or (
+                is_word(want[-1]) and is_word(after)
+            )
+            # Repeated text could make the checks quadratic: stop looking.
+            work += len(want)
+            if work > 2_000_000:
+                break
+            same = not splits and same_words(found, kept)
+            if same:
+                place = (row_of(kept[found]), row_of(kept[stop - 1]))
+                if place not in places:
+                    places.append(place)
+            found = flat.find(want, stop if same else found + 1)
+        if not places:
+            return ""
+        spans = [
+            f"{first_row + a}-{first_row + b}" if a != b else str(first_row + a)
+            for a, b in places
+        ]
+        if len(spans) == 1:
+            where = ("lines " if places[0][0] != places[0][1] else "line ") + spans[0]
+        elif len(spans) > 3:
+            where = "lines " + ", ".join(spans[:3]) + ", ..."
+        else:
+            where = "lines " + ", ".join(spans[:-1]) + " and " + spans[-1]
+        first, last = places[0]
+        shown = lines[first : min(last, first + 11) + 1]
+        echo = "\n".join(self._shorten(line.rstrip("\r")) for line in shown)
+        if last - first + 1 > 12:
+            more = last - first - 11
+            echo += f"\n... ({more} more {'line' if more == 1 else 'lines'})"
+        return (
+            f"The same code is at {where} with other whitespace or line breaks. "
+            f"The file has:\n{echo}"
+        )
+
+    def _aligned_lines_hint(self, snippet_lines, body_lines) -> str:
+        """
+        The hint of _near_miss from the body line that equals the snippet's
+        first line of text and starts the longest run of lines that agree
+        with the snippet's, or '' when there is none or the run is the whole
+        snippet. Both are (file or snippet line number, stripped text) of
+        their lines that are not blank.
+        """
+        snippet_lines = [item for item in snippet_lines if item[1]]
+        if not snippet_lines:
+            return ""
+        first = snippet_lines[0][1]
+        best_at, best_run, spent = -1, 0, 0
+        for at, (_, line) in enumerate(body_lines):
+            if line != first:
+                continue
+            run = 1
+            limit = min(len(snippet_lines), len(body_lines) - at)
+            while run < limit and snippet_lines[run][1] == body_lines[at + run][1]:
+                run += 1
+            if run > best_run:
+                best_at, best_run = at, run
+            # Repeated lines could make this quadratic: stop looking.
+            spent += run
+            if spent > 100_000:
+                break
+        if best_run == 0 or best_run == len(snippet_lines):
+            return ""
+        start = (
+            f"Its line {snippet_lines[0][0]} matches line {body_lines[best_at][0]}; "
+        )
+        if best_at + best_run == len(body_lines):
+            return f"{start}the body ends after line {body_lines[-1][0]}."
+        number, text = snippet_lines[best_run]
+        there = body_lines[best_at + best_run][1]
+        return (
+            f"{start}its line {number} `{self._shorten(text)}` differs from the "
+            f"file's `{self._shorten(there)}` there."
+        )
+
+    def _closest_line_hint(self, snippet_lines, body_lines) -> str:
+        """The hint of _near_miss for the body line closest to the snippet's
+        first line of text, as (file line number, stripped text) pairs, or
+        ''."""
+        first = next((line for _, line in snippet_lines if line), "")
+        if not first:
+            return ""
+        # difflib is quadratic in the length of a line: compare the starts.
+        by_start: dict[str, tuple[int, str]] = {}
+        for number, line in body_lines:
+            by_start.setdefault(line[:200], (number, line))
+        close = difflib.get_close_matches(first[:200], list(by_start), n=1, cutoff=0.6)
+        if not close:
+            return ""
+        number, line = by_start[close[0]]
+        return f"Closest line: {number}: `{self._shorten(line)}`"
 
     def _shifted_matches(
         self, needle: bytes, body_start: int, body_end: int
@@ -8787,7 +9045,9 @@ class Applier:
         part of the searchable text, when only that indentation comes before
         it there (not the signature of a one-line function, or other code),
         and the end over the line break after the last statement, so that a
-        snippet may end with its line's break there too.
+        snippet may end with its line's break there too (not after the
+        expression of a Ruby endless method, whose line break belongs to
+        what follows it).
         For brace-delimited languages, returns
         the body node's native byte range (which includes `{` and `}`), up
         to its `}`: a comment after that, which the JS/TS grammar puts in
@@ -8799,9 +9059,22 @@ class Applier:
             line_start = source_bytes.rfind(b"\n", 0, start_byte) + 1
             if not source_bytes[line_start:start_byte].strip(b" \t"):
                 start_byte = line_start
-            if source_bytes[end_byte : end_byte + 1] == b"\n":
+            if source_bytes[
+                end_byte : end_byte + 1
+            ] == b"\n" and not self._is_endless_expression(body_node):
                 end_byte += 1
         return start_byte, end_byte
+
+    def _is_endless_expression(self, body_node) -> bool:
+        """Whether body_node is the expression of a Ruby endless method
+        (`def f = x`), which has no `end` to close it."""
+        parent = body_node.parent
+        return (
+            self.parser.ext == ".rb"
+            and parent is not None
+            and parent.type in ("method", "singleton_method")
+            and parent.children[-1].type != "end"
+        )
 
     def _body_insert_point(self, target: str, at: str) -> tuple[int, str]:
         """
@@ -9118,7 +9391,7 @@ class Applier:
         if isinstance(item, list):
             lines = item
             if self.parser.ext == ".py":
-                old = self._get_indent(lines[0])
+                old = self._first_indent(lines)
                 lines = [line.removeprefix(old) for line in lines]
             rows, stack = (
                 set(),

@@ -1207,6 +1207,394 @@ def test_feedback_argument_names():
         shutil.rmtree(work, ignore_errors=True)
 
 
+def test_feedback_snippet_hints():
+    print("\n═══ snippet not found: a hint on what the body has ═══")
+
+    # The refusal keeps its first sentence and adds one hint from the first
+    # of these that applies: the same code with other whitespace or line
+    # breaks (the file's lines echoed), a run of matching lines up to the
+    # first that differs, the closest line, or nothing.
+    base = (
+        "{noun} not found in body of '{target}'. Check whitespace and indentation: the text "
+        "must match the body exactly, or as whole lines with the same indentation added to or "
+        "removed from each of them (tabs and spaces differ)."
+    )
+
+    def refusal(name, source, action, newline="\n", noun="Snippet", target="f"):
+        got = _edit_result(name, source, action, newline)
+        head = "REFUSED: " + base.format(noun=noun, target=target)
+        if not got.startswith(head):
+            return got
+        return got[len(head) :]
+
+    rep = lambda old: lambda a: a.replace_in_body("f", old, "x")
+    ws = " The same code is at {where} with other whitespace or line breaks. The file has:\n"
+
+    # The reported case: a type argument list the file breaks over lines.
+    ts = (
+        "function f() {\n  const cfg = {\n    handlers: new Map<\n      string,\n"
+        "      Handler\n    >(),\n  };\n  return cfg;\n}\n"
+    )
+    _exact(
+        "reported: a snippet on one line, the file's on four",
+        refusal("k.ts", ts, rep("handlers: new Map<string, Handler>(),")),
+        ws.format(where="lines 3-6")
+        + "    handlers: new Map<\n      string,\n      Handler\n    >(),",
+    )
+    _exact(
+        "the same for delete_in_body",
+        refusal(
+            "k.ts",
+            ts,
+            lambda a: a.delete_in_body("f", "handlers: new Map<string, Handler>(),"),
+        ),
+        ws.format(where="lines 3-6")
+        + "    handlers: new Map<\n      string,\n      Handler\n    >(),",
+    )
+    _exact(
+        "an anchor of insert_in_body (after) says Anchor snippet",
+        refusal(
+            "k.ts",
+            ts,
+            lambda a: a.insert_in_body(
+                "f", "x();", after="handlers: new Map<string, Handler>(),"
+            ),
+            noun="Anchor snippet",
+        ),
+        ws.format(where="lines 3-6")
+        + "    handlers: new Map<\n      string,\n      Handler\n    >(),",
+    )
+    _exact(
+        "an anchor of insert_in_body (before)",
+        refusal(
+            "k.ts",
+            ts,
+            lambda a: a.insert_in_body("f", "x();", before="return  cfg ;;"),
+            noun="Anchor snippet",
+        ),
+        " Closest line: 8: `return cfg;`",
+    )
+
+    # Tabs and spaces.
+    go = "package main\n\nfunc f() {\n\tif x > 0 {\n\t\treturn 1\n\t}\n}\n"
+    _exact(
+        "tabs in the file, spaces in the snippet",
+        refusal("k.go", go, rep("if x > 0 {\n    return 1\n}")),
+        ws.format(where="lines 4-6") + "\tif x > 0 {\n\t\treturn 1\n\t}",
+    )
+    _exact(
+        "tab-indented python, spaces in the snippet",
+        refusal("k.py", "def f():\n\tif a:\n\t\tx = 1\n", rep("if a:\n    x = 1")),
+        ws.format(where="lines 2-3") + "\tif a:\n\t\tx = 1",
+    )
+
+    # Uneven relative indentation: no one shift makes the lines match.
+    _exact(
+        "uneven relative indentation",
+        refusal(
+            "k.js",
+            "function f(x) {\n  if (x) {\n    y = 1;\n  }\n}\n",
+            rep("if (x) {\n      y = 1;\n}"),
+        ),
+        ws.format(where="lines 2-4") + "  if (x) {\n    y = 1;\n  }",
+    )
+
+    # A line break where the snippet has a space, on one line of the file.
+    _exact(
+        "a one-line body: the whole file line is echoed",
+        refusal("k.js", "function f() { return x; }\n", rep("return x ;")),
+        ws.format(where="line 1") + "function f() { return x; }",
+    )
+    _exact(
+        "a python one-line body",
+        refusal("k.py", "def f(): return x\n", rep("return  x")),
+        ws.format(where="line 1") + "def f(): return x",
+    )
+
+    # Several places: up to three, then an ellipsis; the first one is echoed.
+    two = "function f() {\n  g(1,\n    2);\n  h();\n  g(1,\n      2);\n}\n"
+    _exact(
+        "two places",
+        refusal("k.js", two, rep("g(1, 2);")),
+        ws.format(where="lines 2-3 and 5-6") + "  g(1,\n    2);",
+    )
+    three = (
+        "function f() {\n  g(1,\n    2);\n  h();\n  g(1, 2\n  );\n  k();\n"
+        "  g(1,\n\n  2);\n}\n"
+    )
+    _exact(
+        "three places, one of them on one line",
+        refusal("k.js", three, rep("g(1, 2);")),
+        ws.format(where="lines 2-3, 5-6 and 8-10") + "  g(1,\n    2);",
+    )
+    _exact(
+        "two places that are single lines",
+        refusal(
+            "k.js",
+            "function f() {\n  g(1,2);\n  h();\n  g(1,   2);\n}\n",
+            rep("g(1, 2);"),
+        ),
+        ws.format(where="lines 2 and 4") + "  g(1,2);",
+    )
+    four = "function f() {\n  g(1,\n 2);\n  g(1,\n 2);\n  g(1,\n 2);\n  g(1,\n 2);\n}\n"
+    _exact(
+        "more than three places",
+        refusal("k.js", four, rep("g(1, 2);")),
+        ws.format(where="lines 2-3, 4-5, 6-7, ...") + "  g(1,\n 2);",
+    )
+
+    # The echo stops at 12 lines.
+    args = "".join(f"    a{i},\n" for i in range(1, 21))
+    long_call = f"function f() {{\n  call(\n{args}  );\n}}\n"
+    one_line = "call(" + " ".join(f"a{i}," for i in range(1, 21)) + " );"
+    _exact(
+        "a place of 22 lines is cut at 12",
+        refusal("k.js", long_call, rep(one_line)),
+        ws.format(where="lines 2-23")
+        + "  call(\n"
+        + "".join(f"    a{i},\n" for i in range(1, 12))
+        + "... (10 more lines)",
+    )
+    thirteen = "function f() {\n  call(\n" + "".join(
+        f"    a{i},\n" for i in range(1, 12)
+    )
+    thirteen += "  );\n}\n"
+    one_line = "call(" + " ".join(f"a{i}," for i in range(1, 12)) + " );"
+    _exact(
+        "a place of 13 lines: one more line",
+        refusal("k.js", thirteen, rep(one_line)),
+        ws.format(where="lines 2-14")
+        + "  call(\n"
+        + "".join(f"    a{i},\n" for i in range(1, 12))
+        + "... (1 more line)",
+    )
+    exactly = "function f() {\n  call(\n" + "".join(
+        f"    a{i},\n" for i in range(1, 11)
+    )
+    exactly += "  );\n}\n"
+    one_line = "call(" + " ".join(f"a{i}," for i in range(1, 11)) + " );"
+    _exact(
+        "a place of exactly 12 lines is not cut",
+        refusal("k.js", exactly, rep(one_line)),
+        ws.format(where="lines 2-13")
+        + "  call(\n"
+        + "".join(f"    a{i},\n" for i in range(1, 11))
+        + "  );",
+    )
+    wide = "x" * 200
+    _exact(
+        "an echoed line over 160 characters is shortened",
+        refusal(
+            "k.js",
+            f"function f() {{\n  g(\n    {wide}\n  );\n}}\n",
+            rep(f"g({wide});"),
+        ),
+        ws.format(where="lines 2-4") + "  g(\n    " + "x" * 153 + "...\n  );",
+    )
+
+    # Line endings, a BOM and characters that take more than one byte.
+    crlf = "function f() {\n  g(1,\n    2);\n}\n"
+    for label, snippet in (("LF", "g(1, 2);"), ("CRLF", "g(1,\r\n2);")):
+        _exact(
+            f"a CRLF file, {label} snippet: no carriage return in the echo",
+            refusal("k.js", crlf, rep(snippet), newline="\r\n"),
+            ws.format(where="lines 2-3") + "  g(1,\n    2);",
+        )
+    _exact(
+        "a CRLF python file, alignment hint",
+        refusal(
+            "k.py",
+            "def f():\n    a = 1\n    b = 2\n    return a\n",
+            rep("a = 1\r\nb = 3"),
+            newline="\r\n",
+        ),
+        " Its line 1 matches line 2; its line 2 `b = 3` differs from the file's `b = 2` there.",
+    )
+    _exact(
+        "a file with a BOM",
+        _edit_result(
+            "k.js",
+            "\ufefffunction f() {\n  g(1,\n    2);\n}\n",
+            rep("g(1, 2);"),
+        ),
+        "REFUSED: "
+        + base.format(noun="Snippet", target="f")
+        + ws.format(where="lines 2-3")
+        + "  g(1,\n    2);",
+    )
+    _exact(
+        "non-ASCII text before and in the body",
+        refusal(
+            "k.js",
+            "// héllo wörld ✓\nfunction f() {\n  const s = 'é€',\n    t = 'ü';\n  g();\n}\n",
+            rep("const s = 'é€', t = 'ü';"),
+        ),
+        ws.format(where="lines 3-4") + "  const s = 'é€',\n    t = 'ü';",
+    )
+    _exact(
+        "non-ASCII text in the lines of an alignment hint",
+        refusal(
+            "k.py",
+            "# é\ndef f():\n    a = 'é'\n    b = 'ü'\n    return a\n",
+            rep("a = 'é'\nb = 'ö'"),
+        ),
+        " Its line 1 matches line 3; its line 2 `b = 'ö'` differs from the file's `b = 'ü'` there.",
+    )
+
+    # Whitespace-insensitive matches stop at token edges.
+    _exact(
+        "a snippet inside a longer token: no whitespace hint, the closest line",
+        refusal(
+            "k.py",
+            "def f():\n    maxx = 10\n",
+            rep("x = 1 0"),
+        ),
+        " Closest line: 2: `maxx = 10`",
+    )
+
+    _exact(
+        "a match whose last token is followed by a line that starts with a word",
+        refusal(
+            "k.py",
+            "def f(x):\n    if x:\n        y = 1\n    return y\n",
+            rep("if x:\n  y = 1"),
+        ),
+        ws.format(where="lines 2-3") + "    if x:\n        y = 1",
+    )
+
+    # No whitespace-insensitive match: the lines that agree, then the first
+    # that differs.
+    body = "def f(x):\n    a = 1\n    b = 2\n    c = 3\n    return a\n"
+    _exact(
+        "a changed middle line",
+        refusal("k.py", body, rep("a = 1\nb = 5\nc = 3")),
+        " Its line 1 matches line 2; its line 2 `b = 5` differs from the file's `b = 2` there.",
+    )
+    _exact(
+        "a changed last line, with different indentation",
+        refusal("k.py", body, rep("    a = 1\n    b = 2\n    c = 4")),
+        " Its line 1 matches line 2; its line 3 `c = 4` differs from the file's `c = 3` there.",
+    )
+    _exact(
+        "a changed second line",
+        refusal("k.py", body, rep("a = 1\nb = 5")),
+        " Its line 1 matches line 2; its line 2 `b = 5` differs from the file's `b = 2` there.",
+    )
+    _exact(
+        "the snippet goes on past the end of the body",
+        refusal(
+            "k.py", "def f(x):\n    a = 1\n    b = 2\n", rep("a = 1\nb = 2\nc = 3")
+        ),
+        " Its line 1 matches line 2; the body ends after line 3.",
+    )
+    _exact(
+        "blank lines in the snippet and a leading one are skipped",
+        refusal("k.py", body, rep("\na = 1\n\nb = 5")),
+        " Its line 2 matches line 2; its line 4 `b = 5` differs from the file's `b = 2` there.",
+    )
+    _exact(
+        "the longest run wins over the first line that matches",
+        refusal(
+            "k.py",
+            "def f(x):\n    a = 1\n    z = 0\n    a = 1\n    b = 2\n    c = 9\n",
+            rep("a = 1\nb = 2\nc = 3"),
+        ),
+        " Its line 1 matches line 4; its line 3 `c = 3` differs from the file's `c = 9` there.",
+    )
+    _exact(
+        "a long differing line is shortened",
+        refusal(
+            "k.py",
+            "def f(x):\n    a = 1\n    b = '" + "y" * 200 + "'\n",
+            rep("a = 1\nb = 2"),
+        ),
+        " Its line 1 matches line 2; its line 2 `b = 2` differs from the file's `b = '"
+        + "y" * 152
+        + "...` there.",
+    )
+
+    # No line of the snippet starts a run: the closest line.
+    code = "def f(x):\n    total = compute(x)\n    return total\n"
+    _exact(
+        "a typo in a one-line snippet",
+        refusal("k.py", code, rep("totl = compute(x)")),
+        " Closest line: 2: `total = compute(x)`",
+    )
+    _exact(
+        "a typo in the first line of several",
+        refusal("k.py", code, rep("totl = compute(x)\nreturn total")),
+        " Closest line: 2: `total = compute(x)`",
+    )
+    _exact(
+        "the closest line is stripped and counted in file lines",
+        refusal(
+            "k.js",
+            "// one\n// two\nfunction f() {\n\t\tconsole.log(value);\n}\n",
+            rep("console.log(valu);"),
+        ),
+        " Closest line: 4: `console.log(value);`",
+    )
+
+    # Nothing like it.
+    _exact(
+        "no hint when nothing is close",
+        refusal("k.py", code, rep("zzzzzzzzzz qqqqqqqq")),
+        "",
+    )
+    _exact(
+        "no hint for a snippet of whitespace and a symbol",
+        refusal("k.py", code, rep("   ;")),
+        "",
+    )
+    _exact(
+        "a whitespace-only snippet is not found by its whitespace",
+        refusal("k.py", "def f():\n    pass\n", rep("\t\t")),
+        "",
+    )
+
+    # Whitespace the snippet has between two word characters is code: `a b`
+    # is not `ab`, and `ab` is not `a b`.
+    ab = "def f():\n    int_x = 1\n    ab = 2\n    c d = 3\n"
+    _exact(
+        "a space in the snippet that the file lacks is not the same code",
+        refusal("k.py", ab, rep("a b = 2")),
+        " Closest line: 3: `ab = 2`",
+    )
+    _exact(
+        "a space in the file that the snippet lacks is not the same code",
+        refusal("k.py", ab, rep("cd = 3")),
+        " Closest line: 4: `c d = 3`",
+    )
+    _exact(
+        "spaces next to a symbol still are the same code",
+        refusal("k.py", ab, rep("int_x=1")),
+        ws.format(where="line 2") + "    int_x = 1",
+    )
+
+    # The other refusals are as they were.
+    _refused(
+        "several matches",
+        _edit_result(
+            "k.py",
+            "def f():\n    a = 1\n    a = 1\n",
+            rep("a = 1"),
+        ),
+        "Snippet matches 2 places in body of 'f' (lines 2, 3). Include more surrounding context to make the match unique.",
+    )
+    _exact(
+        "inside a token",
+        _edit_result(
+            "k.py",
+            "def f():\n    max = 10\n",
+            lambda a: a.replace_in_body("f", "x = 1", "y"),
+        ),
+        "REFUSED: Snippet not found in body of 'f' as whole tokens: it occurs only inside "
+        "longer tokens, on line 2. A match must start and end at the edges of identifiers, "
+        "numbers, keywords and operators (in strings and comments, of words); include the "
+        "whole token.",
+    )
+
+
 def test_json():
     print("\n═══ JSON (.json) ═══")
 
@@ -3835,6 +4223,407 @@ def test_feedback_jsonc_and_indent():
         )
 
 
+def test_feedback_expression_bodies():
+    print(
+        "\n═══ replace_in_body and delete_in_body in a body that is one expression ═══"
+    )
+
+    # replace_in_body and delete_in_body match inside the expression of an
+    # arrow function (a constant, an object-literal closure, a class field)
+    # and of a Ruby endless method; the other body tools refuse it.
+    double = "export const double = (x: number): number => x * 2;\n"
+    full = "const full = (u: User) =>\n  `${u.first} ${u.last}`.trim();\n"
+    mk = 'const mk = (a: string) => ({\n  id: a,\n  name: "x",\n});\n'
+    chain = (
+        "const ch = (xs: number[]) => xs\n"
+        "  .filter((x) => x > 1)\n"
+        "  .map((x) => x * 2);\n"
+    )
+    app = "const app = {\n  h: (x) => x * 2,\n  g() {\n    return 1;\n  },\n};\n"
+    field_ts = (
+        "class K {\n  handler = (e: Event) => this.go(e.target);\n  go(t: any) {}\n}\n"
+    )
+    field_js = (
+        "class K {\n  static handler = (e) => this.go(e.target);\n  go(t) {}\n}\n"
+    )
+    field_block = (
+        "class K {\n  private handler = (e: Event) => {\n    this.go(e.target);\n  };\n"
+        "  go(t: any) {}\n}\n"
+    )
+    endless = "class A\n  def f(x) = x * 2\n  def g\n    1\n  end\nend\n"
+    commented = "const c = (x) => x * 2; // doubles\n"
+    # (label, file name, source, action, expected file text)
+    cases = [
+        (
+            "ts arrow: replace a part",
+            "e.ts",
+            double,
+            lambda a: a.replace_in_body("double", "x * 2", "x * 3"),
+            double.replace("x * 2", "x * 3"),
+        ),
+        (
+            "ts arrow: replace with a block",
+            "e.ts",
+            double,
+            lambda a: a.replace_in_body("double", "x * 2", "{ return x; }"),
+            double.replace("x * 2", "{ return x; }"),
+        ),
+        (
+            "ts arrow: the parameter list is not in the body",
+            "e.ts",
+            double,
+            lambda a: a.replace_in_body("double", "x * 2", "y"),
+            double.replace("x * 2", "y"),
+        ),
+        (
+            "ts arrow: a comment after it stays",
+            "e.ts",
+            commented,
+            lambda a: a.replace_in_body("c", "x * 2", "x + x"),
+            "const c = (x) => x + x; // doubles\n",
+        ),
+        (
+            "ts multi-line arrow: delete .trim()",
+            "e.ts",
+            full,
+            lambda a: a.delete_in_body("full", ".trim()"),
+            "const full = (u: User) =>\n  `${u.first} ${u.last}`;\n",
+        ),
+        (
+            "ts multi-line arrow: replace .trim()",
+            "e.ts",
+            full,
+            lambda a: a.replace_in_body("full", ".trim()", ".toUpperCase()"),
+            full.replace(".trim()", ".toUpperCase()"),
+        ),
+        (
+            "ts object literal body: delete a line",
+            "e.ts",
+            mk,
+            lambda a: a.delete_in_body("mk", '  name: "x",\n'),
+            "const mk = (a: string) => ({\n  id: a,\n});\n",
+        ),
+        (
+            "ts object literal body: delete a line by its text",
+            "e.ts",
+            mk,
+            lambda a: a.delete_in_body("mk", 'name: "x",'),
+            "const mk = (a: string) => ({\n  id: a,\n});\n",
+        ),
+        (
+            "ts object literal body: replace a line",
+            "e.ts",
+            mk,
+            lambda a: a.replace_in_body("mk", '  name: "x",', '  name: "y",'),
+            mk.replace('"x"', '"y"'),
+        ),
+        (
+            "ts call chain: replace a call",
+            "e.ts",
+            chain,
+            lambda a: a.replace_in_body(
+                "ch", ".map((x) => x * 2)", ".map((x) => x * 3)"
+            ),
+            chain.replace("x * 2", "x * 3"),
+        ),
+        (
+            "ts call chain: delete a whole line",
+            "e.ts",
+            chain,
+            lambda a: a.delete_in_body("ch", "  .filter((x) => x > 1)\n"),
+            "const ch = (xs: number[]) => xs\n  .map((x) => x * 2);\n",
+        ),
+        (
+            "ts call chain: a snippet in the other call is unique",
+            "e.ts",
+            chain,
+            lambda a: a.replace_in_body("ch", "x > 1", "x > 2"),
+            chain.replace("x > 1", "x > 2"),
+        ),
+        (
+            "js object closure",
+            "e.js",
+            app,
+            lambda a: a.replace_in_body("app.h", "x * 2", "x * 5"),
+            app.replace("x * 2", "x * 5"),
+        ),
+        (
+            "ts class field arrow",
+            "e.ts",
+            field_ts,
+            lambda a: a.replace_in_body("K.handler", "this.go", "this.run"),
+            field_ts.replace("this.go", "this.run"),
+        ),
+        (
+            "ts class field arrow: delete a part",
+            "e.ts",
+            field_ts,
+            lambda a: a.delete_in_body("K.handler", ".target"),
+            field_ts.replace(".target", ""),
+        ),
+        (
+            "js static class field arrow",
+            "e.js",
+            field_js,
+            lambda a: a.replace_in_body("K.handler", "this.go", "this.run"),
+            field_js.replace("this.go", "this.run"),
+        ),
+        (
+            "ts class field arrow with a block: replace_in_body",
+            "e.ts",
+            field_block,
+            lambda a: a.replace_in_body("K.handler", "this.go", "this.run"),
+            field_block.replace("this.go", "this.run"),
+        ),
+        (
+            "ts class field arrow with a block: insert_in_body at=top",
+            "e.ts",
+            field_block,
+            lambda a: a.insert_in_body("K.handler", "log();", at="top"),
+            field_block.replace("    this.go", "    log();\n    this.go"),
+        ),
+        (
+            "ts class field arrow with a block: insert_in_body at=bottom",
+            "e.ts",
+            field_block,
+            lambda a: a.insert_in_body("K.handler", "log();", at="bottom"),
+            field_block.replace("e.target);\n", "e.target);\n    log();\n"),
+        ),
+        (
+            "ts class field arrow with a block: insert_in_body after",
+            "e.ts",
+            field_block,
+            lambda a: a.insert_in_body(
+                "K.handler", "log();", after="this.go(e.target);"
+            ),
+            field_block.replace("e.target);\n", "e.target);\n    log();\n"),
+        ),
+        (
+            "ts class field arrow with a block: replace_function_body",
+            "e.ts",
+            field_block,
+            lambda a: a.replace_function_body("K.handler", "return;"),
+            field_block.replace("this.go(e.target);", "return;"),
+        ),
+        (
+            "ts class field arrow with a block: delete_in_body",
+            "e.ts",
+            field_block,
+            lambda a: a.delete_in_body("K.handler", "    this.go(e.target);\n"),
+            "class K {\n  private handler = (e: Event) => {\n  };\n  go(t: any) {}\n}\n",
+        ),
+        (
+            "ruby endless method: replace a part",
+            "e.rb",
+            endless,
+            lambda a: a.replace_in_body("A.f", "x * 2", "x * 3"),
+            endless.replace("x * 2", "x * 3"),
+        ),
+        (
+            "ruby endless method: delete a part",
+            "e.rb",
+            endless,
+            lambda a: a.delete_in_body("A.f", " * 2"),
+            endless.replace("x * 2", "x"),
+        ),
+        (
+            "ruby endless method: delete a part, a def follows",
+            "e.rb",
+            "class A\n  def f(x) = x * 2\n  def g = 1\nend\n",
+            lambda a: a.delete_in_body("A.f", " * 2"),
+            "class A\n  def f(x) = x\n  def g = 1\nend\n",
+        ),
+        (
+            "ruby method with a body is as before",
+            "e.rb",
+            endless,
+            lambda a: a.replace_in_body("A.g", "1", "2"),
+            endless.replace("    1\n", "    2\n"),
+        ),
+    ]
+    for label, name, source, action, expected in cases:
+        _exact(
+            f"expression body: {label}", _edit_result(name, source, action), expected
+        )
+
+    # (label, file name, source, action, the refusal's wording)
+    whole = "Edit refused: the result would have a syntax error"
+    ruby_gone = "would leave the endless method"
+    refusals = [
+        (
+            "delete the whole expression",
+            "e.ts",
+            double,
+            lambda a: a.delete_in_body("double", "x * 2"),
+            whole,
+        ),
+        (
+            "replace the whole expression with nothing",
+            "e.ts",
+            double,
+            lambda a: a.replace_in_body("double", "x * 2", ""),
+            whole,
+        ),
+        (
+            "ruby: delete the whole expression",
+            "e.rb",
+            "class A\n  def f(x) = x * 2\nend\n",
+            lambda a: a.delete_in_body("A.f", "x * 2"),
+            ruby_gone,
+        ),
+        (
+            "ruby: delete the whole expression, a one-line def follows",
+            "e.rb",
+            "class A\n  def f(x) = x * 2\n  def g = 1\nend\n",
+            lambda a: a.delete_in_body("A.f", "x * 2"),
+            ruby_gone,
+        ),
+        (
+            "ruby: empty the whole expression, a one-line def follows",
+            "e.rb",
+            "class A\n  def f(x) = x * 2\n  def g = 1\nend\n",
+            lambda a: a.replace_in_body("A.f", "x * 2", ""),
+            ruby_gone,
+        ),
+        (
+            "ruby: delete the whole expression, a def with a body follows",
+            "e.rb",
+            "class A\n  def f(x) = x * 2\n\n  def g(y)\n    y\n  end\nend\n",
+            lambda a: a.delete_in_body("A.f", "x * 2"),
+            ruby_gone,
+        ),
+        (
+            "ruby: delete the whole expression of a top-level method",
+            "e.rb",
+            "def f(x) = x * 2\ndef g = 1\n",
+            lambda a: a.delete_in_body("f", "x * 2"),
+            ruby_gone,
+        ),
+        (
+            "ruby: delete an expression on the line below the signature",
+            "e.rb",
+            "class A\n  def g(x) =\n    x + 1\n  def h(a)\n    a\n  end\nend\n",
+            lambda a: a.delete_in_body("A.g", "x + 1"),
+            ruby_gone,
+        ),
+        (
+            "ruby: delete the end of an expression, a def follows",
+            "e.rb",
+            "class A\n  def g(x) =\n    x + 1\n  def h(a)\n    a\n  end\nend\n",
+            lambda a: a.delete_in_body("A.g", "1"),
+            ruby_gone,
+        ),
+        (
+            "ruby: a snippet may not reach over the line break after the expression",
+            "e.rb",
+            "class A\n  def f(x) = x * 2\n  def g = 1\nend\n",
+            lambda a: a.delete_in_body("A.f", "x * 2\n"),
+            "Snippet not found in body of 'A.f'",
+        ),
+        (
+            "ruby: replace with a snippet that ends in a line break",
+            "e.rb",
+            "class A\n  def f(x) = x * 2\n  def g = 1\nend\n",
+            lambda a: a.replace_in_body("A.f", "x * 2\n", ""),
+            "Snippet not found in body of 'A.f'",
+        ),
+        (
+            "text outside the expression is not matched",
+            "e.ts",
+            double,
+            lambda a: a.replace_in_body("double", "number", "string"),
+            "Snippet not found in body of 'double'",
+        ),
+        (
+            "text of the next member is not matched",
+            "e.ts",
+            field_ts,
+            lambda a: a.replace_in_body("K.handler", "go(t: any)", "go()"),
+            "Snippet not found in body of 'K.handler'",
+        ),
+        (
+            "an ambiguous snippet",
+            "e.ts",
+            chain,
+            lambda a: a.replace_in_body("ch", "(x)", "(y)"),
+            "Snippet matches 2 places in body of 'ch'",
+        ),
+    ]
+    for label, name, source, action, reason in refusals:
+        _refused(
+            f"expression body: {label}", _edit_result(name, source, action), reason
+        )
+
+    # The tools that need a block refuse an expression body, name
+    # replace_in_body, and name the tool that rewrites the function.
+    tools = [
+        (
+            "replace_function_body",
+            lambda t: lambda a: a.replace_function_body(t, "return 1;"),
+        ),
+        (
+            "insert_in_body at=top",
+            lambda t: lambda a: a.insert_in_body(t, "x", at="top"),
+        ),
+        (
+            "insert_in_body at=bottom",
+            lambda t: lambda a: a.insert_in_body(t, "x", at="bottom"),
+        ),
+        (
+            "insert_in_body after",
+            lambda t: lambda a: a.insert_in_body(t, "x", after="x"),
+        ),
+        (
+            "insert_in_body before",
+            lambda t: lambda a: a.insert_in_body(t, "x", before="x"),
+        ),
+    ]
+    shape = "an arrow function with an expression body (`(...) => expression`), not a block of statements"
+    instead = "edit part of the expression with replace_in_body, or rewrite it with "
+    # (label, file name, source, target, the tool that rewrites it)
+    targets = [
+        ("ts const arrow", "e.ts", double, "double", "replace_function"),
+        ("ts multi-line arrow", "e.ts", full, "full", "replace_function"),
+        ("js object closure", "e.js", app, "app.h", "replace_value"),
+        ("ts class field arrow", "e.ts", field_ts, "K.handler", "replace_function"),
+        ("js class field arrow", "e.js", field_js, "K.handler", "replace_function"),
+    ]
+    for tlabel, name, source, target, rewrite in targets:
+        for label, make in tools:
+            result = _edit_result(name, source, make(target))
+            _refused(
+                f"expression body: {label} on a {tlabel}",
+                result,
+                f"'{target}' is {shape}: {instead}{rewrite}",
+            )
+    for label, make in tools:
+        result = _edit_result("e.rb", endless, make("A.f"))
+        _refused(
+            f"expression body: {label} on a ruby endless method",
+            result,
+            "'A.f' is an endless method (`def name = expression`), not a body of statements: "
+            f"{instead}replace_function",
+        )
+
+    # What replace_function and replace_value do with these functions.
+    _exact(
+        "expression body: replace_function rewrites a class field arrow",
+        _edit_result(
+            "e.ts",
+            field_ts,
+            lambda a: a.replace_function(
+                "K.handler", "handler = (e: Event) => {\n  this.go(e);\n};"
+            ),
+        ),
+        "class K {\n  handler = (e: Event) => {\n    this.go(e);\n  };\n  go(t: any) {}\n}\n",
+    )
+    _exact(
+        "expression body: replace_value rewrites an object closure",
+        _edit_result("e.js", app, lambda a: a.replace_value("app.h", "(x) => x")),
+        app.replace("(x) => x * 2", "(x) => x"),
+    )
+
+
 def test_get_signature():
     print("\n═══ get_signature ═══")
 
@@ -4359,6 +5148,403 @@ def test_feedback_snippet_indentation():
         "snippet indentation (py, a partial indentation that does not parse)",
         _edit_result("k.py", py, rep("run", "    finish()", "  done()")),
         "syntax error",
+    )
+
+
+def test_feedback_leading_blank_lines():
+    print(
+        "\n═══ content that starts with a blank line: indented as its first line of code ═══"
+    )
+
+    # A new_snippet or body that starts with a blank line (`\n    x()`) is
+    # re-indented by its first line of code, not by the blank one: the
+    # blank line stays as written and the code goes in at the body's
+    # indentation, as `\nx()` and `    x()` already did.
+    py = "def run():\n    start()\n    finish()\n"
+    py_tabs = "def run():\n\tstart()\n\tfinish()\n"
+    cls = "class A:\n    def m(self):\n        a()\n        b()\n\n    x = 1\n"
+    ts = "class A {\n  m() {\n    a();\n  }\n}\n"
+    js = "function run() {\n  start();\n  finish();\n}\n"
+    go = "package main\n\nfunc run() {\n\tstart()\n\tfinish()\n}\n"
+    c = "void run(void) {\n    start();\n    finish();\n}\n"
+    java = (
+        "class A {\n    void run() {\n        start();\n        finish();\n    }\n}\n"
+    )
+    rb = "def run\n  start\n  finish\nend\n"
+    top = lambda t, s: lambda a: a.insert_in_body(t, s, at="top")
+    bottom = lambda t, s: lambda a: a.insert_in_body(t, s, at="bottom")
+    body = lambda t, s: lambda a: a.replace_function_body(t, s)
+    # (label, file name, source, action, expected file text)
+    cases = [
+        # python, 4 spaces
+        (
+            "py bottom, one line",
+            "k.py",
+            py,
+            bottom("run", "\n    x()"),
+            "def run():\n    start()\n    finish()\n\n    x()\n",
+        ),
+        (
+            "py bottom, two lines",
+            "k.py",
+            py,
+            bottom("run", "\n    a()\n    b()"),
+            "def run():\n    start()\n    finish()\n\n    a()\n    b()\n",
+        ),
+        (
+            "py bottom, a block",
+            "k.py",
+            py,
+            bottom("run", "\n    if x:\n        y()"),
+            "def run():\n    start()\n    finish()\n\n    if x:\n        y()\n",
+        ),
+        (
+            "py bottom, two blank lines",
+            "k.py",
+            py,
+            bottom("run", "\n\n    x()"),
+            "def run():\n    start()\n    finish()\n\n\n    x()\n",
+        ),
+        (
+            "py bottom, a trailing line break",
+            "k.py",
+            py,
+            bottom("run", "\n    x()\n"),
+            "def run():\n    start()\n    finish()\n\n    x()\n",
+        ),
+        (
+            "py top, one line",
+            "k.py",
+            py,
+            top("run", "\n    x()"),
+            "def run():\n\n    x()\n    start()\n    finish()\n",
+        ),
+        (
+            "py top, two lines",
+            "k.py",
+            py,
+            top("run", "\n    a()\n    b()"),
+            "def run():\n\n    a()\n    b()\n    start()\n    finish()\n",
+        ),
+        (
+            "py top, a block",
+            "k.py",
+            py,
+            top("run", "\n    if x:\n        y()"),
+            "def run():\n\n    if x:\n        y()\n    start()\n    finish()\n",
+        ),
+        (
+            "py top, two blank lines",
+            "k.py",
+            py,
+            top("run", "\n\n    x()"),
+            "def run():\n\n\n    x()\n    start()\n    finish()\n",
+        ),
+        (
+            "py top, a trailing line break",
+            "k.py",
+            py,
+            top("run", "\n    x()\n"),
+            "def run():\n\n    x()\n    start()\n    finish()\n",
+        ),
+        (
+            "py, unchanged: no blank line first",
+            "k.py",
+            py,
+            bottom("run", "    x()\n    y()"),
+            "def run():\n    start()\n    finish()\n    x()\n    y()\n",
+        ),
+        (
+            "py, unchanged: a blank line first, no indentation",
+            "k.py",
+            py,
+            bottom("run", "\nx()"),
+            "def run():\n    start()\n    finish()\n\n    x()\n",
+        ),
+        (
+            "py, a docstring-like string keeps its lines",
+            "k.py",
+            py,
+            bottom("run", '\n    """doc\n      more\n    """'),
+            'def run():\n    start()\n    finish()\n\n    """doc\n      more\n    """\n',
+        ),
+        # a method: an 8-space body
+        (
+            "method bottom, written at the body's indentation",
+            "k.py",
+            cls,
+            bottom("A.m", "\n        x()"),
+            "class A:\n    def m(self):\n        a()\n        b()\n\n        x()\n\n    x = 1\n",
+        ),
+        (
+            "method bottom, written one level in",
+            "k.py",
+            cls,
+            bottom("A.m", "\n    x()"),
+            "class A:\n    def m(self):\n        a()\n        b()\n\n        x()\n\n    x = 1\n",
+        ),
+        (
+            "method top, written at the body's indentation",
+            "k.py",
+            cls,
+            top("A.m", "\n        x()"),
+            "class A:\n    def m(self):\n\n        x()\n        a()\n        b()\n\n    x = 1\n",
+        ),
+        (
+            "method top, written one level in",
+            "k.py",
+            cls,
+            top("A.m", "\n    x()"),
+            "class A:\n    def m(self):\n\n        x()\n        a()\n        b()\n\n    x = 1\n",
+        ),
+        # python indented with tabs
+        (
+            "py tabs bottom, spaces",
+            "k.py",
+            py_tabs,
+            bottom("run", "\n    x()"),
+            "def run():\n\tstart()\n\tfinish()\n\n\tx()\n",
+        ),
+        (
+            "py tabs bottom, a block in spaces",
+            "k.py",
+            py_tabs,
+            bottom("run", "\n    if x:\n        y()"),
+            "def run():\n\tstart()\n\tfinish()\n\n\tif x:\n\t\ty()\n",
+        ),
+        (
+            "py tabs bottom, a block in tabs",
+            "k.py",
+            py_tabs,
+            bottom("run", "\n\tif x:\n\t\ty()"),
+            "def run():\n\tstart()\n\tfinish()\n\n\tif x:\n\t\ty()\n",
+        ),
+        (
+            "py tabs top, a block in spaces",
+            "k.py",
+            py_tabs,
+            top("run", "\n    if x:\n        y()"),
+            "def run():\n\n\tif x:\n\t\ty()\n\tstart()\n\tfinish()\n",
+        ),
+        (
+            "py tabs top, a tab",
+            "k.py",
+            py_tabs,
+            top("run", "\n\tx()"),
+            "def run():\n\n\tx()\n\tstart()\n\tfinish()\n",
+        ),
+        # brace languages
+        (
+            "js bottom, one line",
+            "k.js",
+            js,
+            bottom("run", "\n  x();"),
+            "function run() {\n  start();\n  finish();\n\n  x();\n}\n",
+        ),
+        (
+            "js bottom, a block",
+            "k.js",
+            js,
+            bottom("run", "\n  if (x) {\n    y();\n  }"),
+            "function run() {\n  start();\n  finish();\n\n  if (x) {\n    y();\n  }\n}\n",
+        ),
+        (
+            "js top, two lines",
+            "k.js",
+            js,
+            top("run", "\n  a();\n  b();"),
+            "function run() {\n\n  a();\n  b();\n  start();\n  finish();\n}\n",
+        ),
+        (
+            "js top, two blank lines and a trailing line break",
+            "k.js",
+            js,
+            top("run", "\n\n  x();\n"),
+            "function run() {\n\n\n  x();\n  start();\n  finish();\n}\n",
+        ),
+        (
+            "ts method bottom",
+            "k.ts",
+            ts,
+            bottom("A.m", "\n    x();\n    y();"),
+            "class A {\n  m() {\n    a();\n\n    x();\n    y();\n  }\n}\n",
+        ),
+        (
+            "ts method top",
+            "k.ts",
+            ts,
+            top("A.m", "\n    x();\n    y();"),
+            "class A {\n  m() {\n\n    x();\n    y();\n    a();\n  }\n}\n",
+        ),
+        (
+            "go bottom, tabs",
+            "k.go",
+            go,
+            bottom("run", "\n\tif x {\n\t\ty()\n\t}"),
+            "package main\n\nfunc run() {\n\tstart()\n\tfinish()\n\n\tif x {\n\t\ty()\n\t}\n}\n",
+        ),
+        (
+            "go bottom, spaces",
+            "k.go",
+            go,
+            bottom("run", "\n    x()"),
+            "package main\n\nfunc run() {\n\tstart()\n\tfinish()\n\n\tx()\n}\n",
+        ),
+        (
+            "go top, two blank lines",
+            "k.go",
+            go,
+            top("run", "\n\n\tx()"),
+            "package main\n\nfunc run() {\n\n\n\tx()\n\tstart()\n\tfinish()\n}\n",
+        ),
+        (
+            "c bottom, a block",
+            "k.c",
+            c,
+            bottom("run", "\n    if (x) {\n        y();\n    }"),
+            "void run(void) {\n    start();\n    finish();\n\n    if (x) {\n        y();\n    }\n}\n",
+        ),
+        (
+            "c top, two spaces for a four-space body",
+            "k.c",
+            c,
+            top("run", "\n  x();"),
+            "void run(void) {\n\n    x();\n    start();\n    finish();\n}\n",
+        ),
+        (
+            "java bottom",
+            "k.java",
+            java,
+            bottom("A.run()", "\n        x();\n        y();"),
+            "class A {\n    void run() {\n        start();\n        finish();\n\n        x();\n        y();\n    }\n}\n",
+        ),
+        (
+            "ruby bottom",
+            "k.rb",
+            rb,
+            bottom("run", "\n    x\n"),
+            "def run\n  start\n  finish\n\n  x\nend\n",
+        ),
+        (
+            "ruby top, a block",
+            "k.rb",
+            rb,
+            top("run", "\n  if x\n    y\n  end"),
+            "def run\n\n  if x\n    y\n  end\n  start\n  finish\nend\n",
+        ),
+        # replace_function_body
+        (
+            "replace_function_body py",
+            "k.py",
+            py,
+            body("run", "\n    if x:\n        y()"),
+            "def run():\n\n    if x:\n        y()\n",
+        ),
+        (
+            "replace_function_body py method",
+            "k.py",
+            cls,
+            body("A.m", "\n        x()\n        y()"),
+            "class A:\n    def m(self):\n\n        x()\n        y()\n\n    x = 1\n",
+        ),
+        (
+            "replace_function_body py tabs",
+            "k.py",
+            py_tabs,
+            body("run", "\n    x()\n    y()"),
+            "def run():\n\n\tx()\n\ty()\n",
+        ),
+        (
+            "replace_function_body ts method",
+            "k.ts",
+            ts,
+            body("A.m", "\n    x();\n    y();"),
+            "class A {\n  m() {\n\n    x();\n    y();\n  }\n}\n",
+        ),
+        (
+            "replace_function_body go",
+            "k.go",
+            go,
+            body("run", "\n  x()\n"),
+            "package main\n\nfunc run() {\n\n\tx()\n}\n",
+        ),
+        # replace_function: the blank line stays above the new code
+        (
+            "replace_function py method",
+            "k.py",
+            cls,
+            lambda a: a.replace_function("A.m", "\n    def m(self):\n        z()"),
+            "class A:\n\n    def m(self):\n        z()\n\n    x = 1\n",
+        ),
+        (
+            "replace_function py method, a block",
+            "k.py",
+            cls,
+            lambda a: a.replace_function(
+                "A.m", "\n\n    def m(self):\n        if q:\n            z()\n"
+            ),
+            "class A:\n\n\n    def m(self):\n        if q:\n            z()\n\n    x = 1\n",
+        ),
+        (
+            "replace_function js method",
+            "k.js",
+            "class A {\n  m() {\n    a();\n  }\n}\n",
+            lambda a: a.replace_function("A.m", "\n  m() {\n    z();\n  }"),
+            "class A {\n\n  m() {\n    z();\n  }\n}\n",
+        ),
+        # the other callers of the re-indentation
+        (
+            "add_method",
+            "k.py",
+            cls,
+            lambda a: a.add_method("A", "\n    def n(self):\n        pass"),
+            "class A:\n    def m(self):\n        a()\n        b()\n\n    x = 1\n\n    def n(self):\n        pass\n",
+        ),
+        (
+            "insert_sibling",
+            "k.py",
+            cls,
+            lambda a: a.insert_sibling(
+                "A.m", "\n    def n(self):\n        pass", position="before"
+            ),
+            "class A:\n    def n(self):\n        pass\n\n    def m(self):\n        a()\n        b()\n\n    x = 1\n",
+        ),
+        (
+            "add_top_level, unchanged: the blank line stays as written",
+            "k.py",
+            py,
+            lambda a: a.add_top_level("\ndef n():\n    pass", position="bottom"),
+            "def run():\n    start()\n    finish()\n\n\n\ndef n():\n    pass\n",
+        ),
+        (
+            "edit_leading_comment add",
+            "k.py",
+            cls,
+            lambda a: a.edit_leading_comment(
+                "A.m", op="add", comment="\n    # x\n    # y"
+            ),
+            "class A:\n\n    # x\n    # y\n    def m(self):\n        a()\n        b()\n\n    x = 1\n",
+        ),
+    ]
+    for label, name, source, action, expected in cases:
+        _exact(
+            f"leading blank lines ({label})",
+            _edit_result(name, source, action),
+            expected,
+        )
+
+    # CRLF files keep their line breaks.
+    _exact(
+        "leading blank lines (CRLF, bottom)",
+        _edit_result("k.py", py, bottom("run", "\r\n    if x:\r\n        y()"), "\r\n"),
+        "def run():\r\n    start()\r\n    finish()\r\n\r\n    if x:\r\n        y()\r\n",
+    )
+
+    # Content that is all blank lines adds nothing to a body.
+    _exact(
+        "leading blank lines (only blank lines, bottom)",
+        _edit_result("k.py", py, bottom("run", "\n\n")),
+        py,
     )
 
 
@@ -13314,10 +14500,14 @@ def test_js_ts_symbol_kinds():
                 lambda a: a.replace_function_body("sq", "return n;"),
             ),
             ("insert_in_body", lambda a: a.insert_in_body("sq", "n++;", at="top")),
-            ("replace_in_body", lambda a: a.replace_in_body("sq", "n * n", "n ** 2")),
         ]:
             result = edit(action)
             check(f"{ext} {tool}: expression body refused", result, "expression body")
+            check(
+                f"{ext} {tool}: refusal points to replace_in_body",
+                result,
+                "edit part of the expression with replace_in_body",
+            )
             check(
                 f"{ext} {tool}: refusal points to replace_function",
                 result,
@@ -13328,6 +14518,11 @@ def test_js_ts_symbol_kinds():
                 "PASS" if "[FILE CHANGED]" not in result else result,
                 "PASS",
             )
+        _exact(
+            f"{ext} replace_in_body: expression body",
+            edit(lambda a: a.replace_in_body("sq", "n * n", "n ** 2")),
+            js.replace("n * n", "n ** 2"),
+        )
         _exact(
             f"{ext} replace_signature: with its const",
             edit(lambda a: a.replace_signature("add", "const add = (a, b, c) =>")),
@@ -33430,6 +34625,7 @@ if __name__ == "__main__":
     test_byte_order_mark()
     test_feedback_tool_errors()
     test_feedback_argument_names()
+    test_feedback_snippet_hints()
     test_lone_surrogate()
     test_python_list_append()
     test_final_review_followups()
@@ -33456,6 +34652,7 @@ if __name__ == "__main__":
     test_target_resolution_followups()
     test_body_snippets()
     test_feedback_snippet_indentation()
+    test_feedback_leading_blank_lines()
     test_content_layout()
     test_lists_docstrings_bodies()
     test_snippet_layout_followups()
@@ -33474,6 +34671,7 @@ if __name__ == "__main__":
     test_final_cpp_method_sections()
     test_final_ruby_clause_layout()
     test_feedback_jsonc_and_indent()
+    test_feedback_expression_bodies()
 
     # Reset all fixtures to clean state after tests
     for lang in FIXTURES:

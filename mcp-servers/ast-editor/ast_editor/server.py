@@ -374,7 +374,8 @@ def replace_function_body(
     method's rescue, else and ensure clauses stay and only the code before
     them is replaced, unless content has clauses of its own. Refused for a
     function without a block body: a Ruby endless method, or an arrow
-    function whose body is an expression (use replace_function).
+    function whose body is an expression (use replace_in_body for part of
+    it, or replace_function).
 
     Use this when: changing the implementation but not the interface.
     Don't use this when: the parameters or return type change too
