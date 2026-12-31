@@ -6,6 +6,7 @@ import os
 import re
 import sys
 import warnings
+
 from ast_editor.parser import (
     C_EXTS,
     CPP_EXTS,
@@ -102,11 +103,22 @@ _BODILESS_FUNCTIONS = (
 
 # The C/C++ class, struct, union and enum nodes, which leave out the `;`
 # after their `}` (see Applier._symbol_span).
-_C_TYPE_SPECIFIERS = ("class_specifier", "struct_specifier", "union_specifier", "enum_specifier")
+_C_TYPE_SPECIFIERS = (
+    "class_specifier",
+    "struct_specifier",
+    "union_specifier",
+    "enum_specifier",
+)
 
 # The C/C++ preprocessor conditionals, whose branches hold declarations of
 # the scope they are in (see Applier._scope_members).
-_PREPROC_CONDITIONALS = ("preproc_if", "preproc_ifdef", "preproc_else", "preproc_elif", "preproc_elifdef")
+_PREPROC_CONDITIONALS = (
+    "preproc_if",
+    "preproc_ifdef",
+    "preproc_else",
+    "preproc_elif",
+    "preproc_elifdef",
+)
 
 # The constructs a symbol can end that only add what is written before it,
 # so that an edit to the whole symbol takes them too (see
@@ -191,7 +203,12 @@ _TEXT_NODES = (
     "preproc_arg",
 )
 _INTERPOLATIONS = ("interpolation", "template_substitution")
-_STRING_DELIMITERS = ("string_start", "string_end", "raw_string_delimiter", "heredoc_end")
+_STRING_DELIMITERS = (
+    "string_start",
+    "string_end",
+    "raw_string_delimiter",
+    "heredoc_end",
+)
 # A character that continues an identifier, number or keyword.
 _WORD_CHARACTER = re.compile(r"\w")
 
@@ -280,7 +297,9 @@ def _unquote(text: str) -> str:
 def _natural(text: str) -> list:
     """`text` split for a natural sort, as isort and ruff sort: its runs of
     digits as numbers, the text between them as text ('a9' before 'a10')."""
-    return [int(part) if i % 2 else part for i, part in enumerate(re.split(r"(\d+)", text))]
+    return [
+        int(part) if i % 2 else part for i, part in enumerate(re.split(r"(\d+)", text))
+    ]
 
 
 def _name_type(name: str) -> int:
@@ -367,7 +386,11 @@ def _refusing_lone_surrogates(cls):
         return wrapper
 
     for name, attr in list(vars(cls).items()):
-        if not name.startswith("_") and callable(attr) and not isinstance(attr, (staticmethod, classmethod)):
+        if (
+            not name.startswith("_")
+            and callable(attr)
+            and not isinstance(attr, (staticmethod, classmethod))
+        ):
             setattr(cls, name, checking(attr))
     return cls
 
@@ -423,7 +446,11 @@ class Applier:
                 result.append(target_indent + line.lstrip(" \t"))
         for rows, shifts in self._literal_rows(content_lines):
             kept = content_lines[rows.start : rows.stop]
-            moved = [self._shift_line(line, old_indent, target_indent) for line in kept] if shifts else [None]
+            moved = (
+                [self._shift_line(line, old_indent, target_indent) for line in kept]
+                if shifts
+                else [None]
+            )
             result[rows.start : rows.stop] = kept if None in moved else moved
         return result
 
@@ -451,7 +478,9 @@ class Applier:
             # Python parses only from column 0, and where a string ends does
             # not depend on how its lines are indented.
             old = self._get_indent(lines[0])
-            lines = [line[len(old) :] if line.startswith(old) else line for line in lines]
+            lines = [
+                line[len(old) :] if line.startswith(old) else line for line in lines
+            ]
         root = self.parser.parse("\n".join(lines).encode("utf-8")).root_node
         literals, openers, documents, stack = [], [], [], [root]
         while stack:
@@ -469,7 +498,10 @@ class Applier:
         bodies = [node for node in literals if node.type == "heredoc_body"]
         squiggly = {}
         if len(bodies) == len(openers):
-            squiggly = {body.start_byte: opener.text.startswith(b"<<~") for body, opener in zip(bodies, openers)}
+            squiggly = {
+                body.start_byte: opener.text.startswith(b"<<~")
+                for body, opener in zip(bodies, openers)
+            }
         result = []
         for node in literals:
             if node.type == "heredoc_body":
@@ -480,7 +512,9 @@ class Applier:
                 shifts = self._is_docstring(node)
             else:
                 shifts = False
-            result.append((range(node.start_point[0] + 1, node.end_point[0] + 1), shifts))
+            result.append(
+                (range(node.start_point[0] + 1, node.end_point[0] + 1), shifts)
+            )
         return result + [(rows, False) for rows in documents]
 
     @classmethod
@@ -492,7 +526,10 @@ class Applier:
             return False
         body = stmt.parent
         if body.type == "block":
-            if body.parent is None or body.parent.type not in ("function_definition", "class_definition"):
+            if body.parent is None or body.parent.type not in (
+                "function_definition",
+                "class_definition",
+            ):
                 return False
         elif body.type != "module":
             return False
@@ -502,7 +539,11 @@ class Applier:
         """Whether `node` is a Ruby embedded document (`=begin` ... `=end`),
         which tree-sitter-ruby reads as a comment wherever its `=begin` starts
         (Ruby, only at the start of a line)."""
-        return self.parser.ext == ".rb" and node.type == "comment" and node.text.startswith(b"=begin")
+        return (
+            self.parser.ext == ".rb"
+            and node.type == "comment"
+            and node.text.startswith(b"=begin")
+        )
 
     def _misplaced_document(self, root):
         """The first Ruby embedded document under `root` whose `=begin` does
@@ -617,10 +658,16 @@ class Applier:
             # Several members read at another depth: the shallowest line of
             # code starts one of them, a def, class or decorator.
             free = {i for rows, _ in self._literal_rows(lines) for i in rows}
-            code = [i for i in later if i not in free and not lines[i].lstrip(" \t").startswith("#")]
+            code = [
+                i
+                for i in later
+                if i not in free and not lines[i].lstrip(" \t").startswith("#")
+            ]
             if code:
                 shallowest = min(code, key=lambda i: len(self._get_indent(lines[i])))
-                if re.match(r"(@|class\b|def\b|async\s+def\b)", lines[shallowest].lstrip(" \t")):
+                if re.match(
+                    r"(@|class\b|def\b|async\s+def\b)", lines[shallowest].lstrip(" \t")
+                ):
                     tried.append((self._get_indent(lines[shallowest]), shallowest))
         tried.append((indent, None))
         for read_at, anchor in tried:
@@ -628,7 +675,9 @@ class Applier:
                 return read_at
         return None
 
-    def _fits_read_shape(self, lines: list[str], read_at: str, anchor: int | None) -> bool:
+    def _fits_read_shape(
+        self, lines: list[str], read_at: str, anchor: int | None
+    ) -> bool:
         """Whether the content `lines` reads as read_symbol shows a symbol
         read at the indentation `read_at` (see _read_shape_indent), with the
         line `anchor`, if given, one of its lines of code at `read_at`. The
@@ -650,7 +699,12 @@ class Applier:
         anchored = anchor is None
         # The last line at `read_at` and the lines of code below it, and the
         # line the last member starts on.
-        group, previous, below, start = self._overload_name(lines), lines[0].strip(" \t"), [], 0
+        group, previous, below, start = (
+            self._overload_name(lines),
+            lines[0].strip(" \t"),
+            [],
+            0,
+        )
         for i in range(1, len(lines)):
             line = lines[i]
             if not line.strip(" \t") or i in free or self._free_line(root, absolute, i):
@@ -659,8 +713,13 @@ class Applier:
                 return False
             at_level = self._get_indent(line) == read_at
             if at_level and header:
-                header = self._is_header_line(line) or self._symbol_level_line(line, closing=True)
-            elif at_level and (self._is_header_line(line) or not self._symbol_level_line(line, closing=False)):
+                header = self._is_header_line(line) or self._symbol_level_line(
+                    line, closing=True
+                )
+            elif at_level and (
+                self._is_header_line(line)
+                or not self._symbol_level_line(line, closing=False)
+            ):
                 if not (
                     self._overload_member(line, previous, below, group)
                     or self._next_member(lines, start, i, read_at, previous)
@@ -693,7 +752,9 @@ class Applier:
             return found.group(1) if found else None
         return None
 
-    def _overload_member(self, line: str, previous: str, below: list[str], name: str | None) -> bool:
+    def _overload_member(
+        self, line: str, previous: str, below: list[str], name: str | None
+    ) -> bool:
         """Whether `line`, at the indentation of the symbol it is part of,
         starts another member of the overload group of the function `name`
         (TreeSitterParser.python_overload, _overload_group), the line at that
@@ -715,17 +776,23 @@ class Applier:
         definition = rf"(?:async\s+)?def\s+{re.escape(name)}\b"
         if not (re.match(definition, previous) or previous.startswith(")")):
             return False
-        inline = re.search(r":\s*\.\.\.\s*(?:#.*)?$", previous) is not None and not below
+        inline = (
+            re.search(r":\s*\.\.\.\s*(?:#.*)?$", previous) is not None and not below
+        )
         empty = (
             re.search(r":\s*(?:#.*)?$", previous) is not None
             and below
-            and all(text in ("...", "pass") or text.startswith(("'", '"')) for text in below)
+            and all(
+                text in ("...", "pass") or text.startswith(("'", '"')) for text in below
+            )
         )
         if not (inline or empty):
             return False
         return code.startswith("@") or re.match(definition, code) is not None
 
-    def _next_member(self, lines: list[str], start: int, row: int, read_at: str, previous: str) -> bool:
+    def _next_member(
+        self, lines: list[str], start: int, row: int, read_at: str, previous: str
+    ) -> bool:
         """
         Whether the line `row` of the content `lines`, at `read_at`, the
         indentation of the symbol it is part of, starts another member
@@ -765,14 +832,17 @@ class Applier:
         initializer list (`: x(1)`), or a Ruby `else`, `elsif`, `rescue`,
         `ensure`, `when` or `in`."""
         code = line.strip(" \t")
-        if code[:1] in ("}", ")", "]", ">") or (self.parser.ext == ".rb" and re.match(r"end\b", code)):
+        if code[:1] in ("}", ")", "]", ">") or (
+            self.parser.ext == ".rb" and re.match(r"end\b", code)
+        ):
             return True
         if closing:
             return False
         if self.parser.ext == ".rb":
             return re.match(r"(else|elsif|rescue|ensure|when|in)\b", code) is not None
         if self.parser.ext in CPP_EXTS and (
-            re.match(r"(public|protected|private)\b[\w \t]*:(?!:)", code) or re.match(r":(?!:)", code)
+            re.match(r"(public|protected|private)\b[\w \t]*:(?!:)", code)
+            or re.match(r":(?!:)", code)
         ):
             return True
         return code.startswith("{") or self._is_header_line(line)
@@ -809,13 +879,21 @@ class Applier:
         if "comment" in node.type:
             return True
         directive = node
-        while directive is not None and directive.type not in ("preproc_def", "preproc_function_def", "preproc_call"):
+        while directive is not None and directive.type not in (
+            "preproc_def",
+            "preproc_function_def",
+            "preproc_call",
+        ):
             directive = directive.parent
         if directive is not None and directive.start_point[0] < row:
             # A line a macro continues on after a `\`.
             return True
         parent = node.parent
-        return parent is not None and parent.type == "labeled_statement" and parent.start_byte == node.start_byte
+        return (
+            parent is not None
+            and parent.type == "labeled_statement"
+            and parent.start_byte == node.start_byte
+        )
 
     def _symbol_span(self, node):
         """
@@ -844,16 +922,23 @@ class Applier:
         if group is not None:
             first, last = group
             prev = first.prev_named_sibling
-            while prev is not None and (prev.type == "decorator" or "comment" in prev.type):
+            while prev is not None and (
+                prev.type == "decorator" or "comment" in prev.type
+            ):
                 if prev.type == "decorator":
                     first = prev
                 prev = prev.prev_named_sibling
             return first, last
         parent = node.parent
-        if parent is not None and parent.type in ("export_statement", "decorated_definition"):
+        if parent is not None and parent.type in (
+            "export_statement",
+            "decorated_definition",
+        ):
             return parent, parent
         if self.parser.ext in C_EXTS + CPP_EXTS:
-            while node.parent is not None and node.parent.type == "template_declaration":
+            while (
+                node.parent is not None and node.parent.type == "template_declaration"
+            ):
                 node = node.parent
             end = node.next_sibling
             if (
@@ -863,7 +948,10 @@ class Applier:
                 and not self.parser.source_bytes[node.end_byte : end.start_byte].strip()
             ):
                 # A member class is a field_declaration of its own with its `;`.
-                if node.parent.type == "field_declaration" and node.parent.child_count == 2:
+                if (
+                    node.parent.type == "field_declaration"
+                    and node.parent.child_count == 2
+                ):
                     return node.parent, node.parent
                 return node, end
             return node, node
@@ -942,10 +1030,22 @@ class Applier:
         parser = self.parser
         if parser.ext in (".ts", ".tsx"):
             wrappers = ("export_statement", "ambient_declaration")
-            signatures = ("function_signature", "method_signature", "abstract_method_signature")
-            functions = signatures + ("function_declaration", "generator_function_declaration", "method_definition")
+            signatures = (
+                "function_signature",
+                "method_signature",
+                "abstract_method_signature",
+            )
+            functions = signatures + (
+                "function_declaration",
+                "generator_function_declaration",
+                "method_definition",
+            )
         elif parser.ext == ".py":
-            wrappers, signatures, functions = (), (), ("function_definition", "decorated_definition")
+            wrappers, signatures, functions = (
+                (),
+                (),
+                ("function_definition", "decorated_definition"),
+            )
         else:
             return None
         if node.type not in functions:
@@ -954,14 +1054,19 @@ class Applier:
         def declaration(statement):
             while statement is not None and statement.type in wrappers:
                 statement = statement.child_by_field_name("declaration") or next(
-                    (c for c in statement.named_children if "comment" not in c.type), None
+                    (c for c in statement.named_children if "comment" not in c.type),
+                    None,
                 )
             return statement
 
         def name_of(declaration):
             if declaration is not None and declaration.type == "decorated_definition":
                 declaration = declaration.child_by_field_name("definition")
-            name = declaration.child_by_field_name("name") if declaration is not None else None
+            name = (
+                declaration.child_by_field_name("name")
+                if declaration is not None
+                else None
+            )
             return parser.node_text(name) if name is not None else None
 
         name = name_of(node)
@@ -980,13 +1085,19 @@ class Applier:
         sibling = statement.prev_named_sibling
         # The decorators the TS grammar places beside a method come between
         # its signatures and it.
-        while sibling is not None and ("comment" in sibling.type or sibling.type == "decorator" or announces(sibling)):
+        while sibling is not None and (
+            "comment" in sibling.type
+            or sibling.type == "decorator"
+            or announces(sibling)
+        ):
             if announces(sibling):
                 first = sibling
             sibling = sibling.prev_named_sibling
         if announces(statement):
             sibling = statement.next_named_sibling
-            while sibling is not None and ("comment" in sibling.type or announces(sibling)):
+            while sibling is not None and (
+                "comment" in sibling.type or announces(sibling)
+            ):
                 if "comment" not in sibling.type:
                     last = sibling
                 sibling = sibling.next_named_sibling
@@ -1001,8 +1112,11 @@ class Applier:
         None."""
         while node is not None and node.type == "template_declaration":
             node = next(
-                (c for c in reversed(node.named_children)
-                 if c.type != "template_parameter_list" and "comment" not in c.type),
+                (
+                    c
+                    for c in reversed(node.named_children)
+                    if c.type != "template_parameter_list" and "comment" not in c.type
+                ),
                 None,
             )
         return node
@@ -1035,12 +1149,16 @@ class Applier:
             if parent is None or parent.parent is None:
                 break
             later = [
-                c for c in parent.children
-                if c != last and c.start_byte >= last.end_byte and "comment" not in c.type
+                c
+                for c in parent.children
+                if c != last
+                and c.start_byte >= last.end_byte
+                and "comment" not in c.type
             ]
             heads = (
                 self.parser.ext in C_EXTS + CPP_EXTS
-                and parent.type in ("type_definition", "declaration", "field_declaration")
+                and parent.type
+                in ("type_definition", "declaration", "field_declaration")
                 and parent.child_by_field_name("type") == last
             )
             if not heads and (later or parent.type not in _UNIT_WRAPPERS):
@@ -1074,7 +1192,8 @@ class Applier:
         (_SEPARATORS), including the `;` that JS/TS parse as an
         empty_statement of its own (`class A {};`)."""
         return node is not None and (
-            (node.type in _SEPARATORS and not node.is_named) or node.type == "empty_statement"
+            (node.type in _SEPARATORS and not node.is_named)
+            or node.type == "empty_statement"
         )
 
     def _line_sharing(self, first, last) -> tuple[bool, object, bool]:
@@ -1106,7 +1225,9 @@ class Applier:
         separator = last.next_sibling
         if not (
             self._is_separator(separator)
-            and not self.parser.source_bytes[last.end_byte : separator.start_byte].strip()
+            and not self.parser.source_bytes[
+                last.end_byte : separator.start_byte
+            ].strip()
         ):
             separator = None
         end = last if separator is None else separator
@@ -1121,7 +1242,9 @@ class Applier:
         row = node.start_point[0]
         line = self.lines[row]
         column = len(line[: len(line) - len(line.lstrip())].encode("utf-8"))
-        start = self.parser.tree.root_node.descendant_for_point_range((row, column), (row, column))
+        start = self.parser.tree.root_node.descendant_for_point_range(
+            (row, column), (row, column)
+        )
         while start is not None and start.parent != node.parent:
             start = start.parent
         return start is not None and start.is_named and "comment" not in start.type
@@ -1139,7 +1262,13 @@ class Applier:
         while src[pos : pos + 1] in (b" ", b"\t"):
             pos += 1
         node = self.parser.tree.root_node.descendant_for_byte_range(pos, pos + 1)
-        return node if node is not None and "comment" in node.type and node.end_byte <= first.start_byte else None
+        return (
+            node
+            if node is not None
+            and "comment" in node.type
+            and node.end_byte <= first.start_byte
+            else None
+        )
 
     def _callable(self, node, target: str):
         """
@@ -1150,7 +1279,10 @@ class Applier:
         a Go `var` gives it (`var f = func() {}`), else node itself.
         """
         if node.type == "decorated_definition":
-            return next((c for c in node.named_children if c.type == "function_definition"), node)
+            return next(
+                (c for c in node.named_children if c.type == "function_definition"),
+                node,
+            )
         leaf = self.parser.target_leaf(target)
         bound = self.parser.js_bound_function(node, leaf)
         if bound is None:
@@ -1162,7 +1294,10 @@ class Applier:
         declares the target as a function without a body: a prototype
         (`int f(int);`) or a method declared in its class (`int g();`,
         `~A();`, `operator bool() const;`)."""
-        if self.parser.ext not in C_EXTS + CPP_EXTS or node.type not in ("declaration", "field_declaration"):
+        if self.parser.ext not in C_EXTS + CPP_EXTS or node.type not in (
+            "declaration",
+            "field_declaration",
+        ):
             return False
         name = self.parser.declared_name(node, self.parser.target_leaf(target))
         return name is not None and self.parser.c_declares_function(name)
@@ -1220,7 +1355,9 @@ class Applier:
         # A comment before the symbol on its first line (`/** @type {X} */
         # let x;`) is no part of it, and stays there as code would.
         if before or after or not self._starts_line(first.start_byte):
-            return self._replace_inline(target, first, last, separator, content, others, drop)
+            return self._replace_inline(
+                target, first, last, separator, content, others, drop
+            )
         start_line = first.start_point[0]
         end_line = self._last_row(last) + 1
 
@@ -1230,19 +1367,30 @@ class Applier:
             # At column 0 read_symbol's shape is the relative and the absolute
             # one too, so the content goes in as written.
             content_lines = self._from_read_shape(content_lines, original_indent)
-        content_lines = self._tabbed(content_lines, original_indent, range(start_line, end_line))
+        content_lines = self._tabbed(
+            content_lines, original_indent, range(start_line, end_line)
+        )
         if content_lines and self._get_indent(content_lines[0]) != original_indent:
             content_lines = self._reindent(content_lines, original_indent)
         # The `;` or `,` after the symbol on its last line (JS's `class A {};`)
         # is not part of it, so it stays unless the content ends with it.
         code = [i for i, line in enumerate(content_lines) if line.strip()]
-        if separator is not None and code and separator.start_point[0] == last.end_point[0] and not drop:
+        if (
+            separator is not None
+            and code
+            and separator.start_point[0] == last.end_point[0]
+            and not drop
+        ):
             mark = self.parser.node_text(separator)
             if not content_lines[code[-1]].rstrip().endswith(mark):
                 content_lines[code[-1]] = content_lines[code[-1]].rstrip() + mark
         # Nor is a comment after it on that line (`int x;  // the x`), which
         # stays after the content unless the content ends with a comment.
-        end = separator if separator is not None and separator.start_point[0] == last.end_point[0] else last
+        end = (
+            separator
+            if separator is not None and separator.start_point[0] == last.end_point[0]
+            else last
+        )
         trailing, trailing_row = self._trailing_comment(end)
         end_line = max(end_line, trailing_row + 1)
         if trailing and code and not self._ends_with_comment(content_lines):
@@ -1267,10 +1415,23 @@ class Applier:
             or separator.type != ";"
         ):
             return False
-        root = self.parser.parse(("class _ {\n" + content + "\n}").encode("utf-8")).root_node
-        body = root.named_children[0].child_by_field_name("body") if root.named_children else None
-        members = [c for c in body.named_children if "comment" not in c.type] if body is not None else []
-        return bool(members) and members[-1].type not in ("field_definition", "public_field_definition")
+        root = self.parser.parse(
+            ("class _ {\n" + content + "\n}").encode("utf-8")
+        ).root_node
+        body = (
+            root.named_children[0].child_by_field_name("body")
+            if root.named_children
+            else None
+        )
+        members = (
+            [c for c in body.named_children if "comment" not in c.type]
+            if body is not None
+            else []
+        )
+        return bool(members) and members[-1].type not in (
+            "field_definition",
+            "public_field_definition",
+        )
 
     def _trailing_comment(self, node) -> tuple[str, int]:
         """The comments after `node` on the line it ends on, with the spaces
@@ -1331,7 +1492,9 @@ class Applier:
             return False
         if self.parser.ext == ".py":
             old = self._get_indent(lines[0])
-            lines = [line[len(old) :] if line.startswith(old) else line for line in lines]
+            lines = [
+                line[len(old) :] if line.startswith(old) else line for line in lines
+            ]
         row = rows[-1]
         column = len(lines[row].rstrip().encode("utf-8")) - 1
         root = self.parser.parse("\n".join(lines).encode("utf-8")).root_node
@@ -1339,7 +1502,14 @@ class Applier:
         return node is not None and "comment" in node.type
 
     def _replace_inline(
-        self, target: str, first, last, separator, content: str, others: list[str], drop: bool = False
+        self,
+        target: str,
+        first,
+        last,
+        separator,
+        content: str,
+        others: list[str],
+        drop: bool = False,
     ) -> str:
         """
         replace_function for a symbol that shares a line with other code:
@@ -1369,7 +1539,9 @@ class Applier:
         indent = self._get_indent(self.lines[self._indent_row(first)])
         if indent:
             lines = self._from_read_shape(lines, indent)
-        lines = self._tabbed(lines, indent, range(first.start_point[0], last.end_point[0] + 1))
+        lines = self._tabbed(
+            lines, indent, range(first.start_point[0], last.end_point[0] + 1)
+        )
         if lines:
             if self._get_indent(lines[0]) != indent:
                 lines = self._reindent(lines, indent)
@@ -1378,7 +1550,9 @@ class Applier:
         text = "\n".join(lines).rstrip(" \t").encode("utf-8")
         src = self.parser.source_bytes
         end = self._code_end(last)
-        if separator is not None and (drop or text.endswith(src[separator.start_byte : separator.end_byte])):
+        if separator is not None and (
+            drop or text.endswith(src[separator.start_byte : separator.end_byte])
+        ):
             end = separator.end_byte
         new = src[: first.start_byte] + text + src[end:]
         # The code after the symbol on its line, comments skipped, must stay
@@ -1393,7 +1567,9 @@ class Applier:
                 pos = max(node.end_byte, pos + 1)
             else:
                 moved = pos + len(new) - len(src)
-                node = self.parser.parse(new).root_node.descendant_for_byte_range(moved, moved + 1)
+                node = self.parser.parse(new).root_node.descendant_for_byte_range(
+                    moved, moved + 1
+                )
                 while node is not None and "comment" not in node.type:
                     node = node.parent
                 if node is not None and node.start_byte < moved:
@@ -1531,19 +1707,34 @@ class Applier:
         def cannot(reason: str) -> ApplierError:
             return ApplierError(f"'{target}' has no value, and {reason}")
 
-        if (node.type == "expression_statement" and ext == ".py") or (node.type == "assignment" and ext == ".rb"):
-            assignment = node.named_children[0] if node.type == "expression_statement" else node
+        if (node.type == "expression_statement" and ext == ".py") or (
+            node.type == "assignment" and ext == ".rb"
+        ):
+            assignment = (
+                node.named_children[0] if node.type == "expression_statement" else node
+            )
             value = assignment.child_by_field_name("right")
             if value is None:
                 # `x: int`
                 return assignment.end_byte, assignment.end_byte, " = "
-            if value.type in ("assignment", "augmented_assignment", "operator_assignment"):
+            if value.type in (
+                "assignment",
+                "augmented_assignment",
+                "operator_assignment",
+            ):
                 raise shared
             # The bodies of the heredocs a Ruby value opens (`X = <<~EOS`)
             # are part of it.
-            return value.start_byte, max(value.end_byte, self._symbol_span(node)[1].end_byte), ""
+            return (
+                value.start_byte,
+                max(value.end_byte, self._symbol_span(node)[1].end_byte),
+                "",
+            )
         leaf = self.parser.target_leaf(target)
-        if node.type in ("lexical_declaration", "variable_declaration") and ext in _JS_EXTS:
+        if (
+            node.type in ("lexical_declaration", "variable_declaration")
+            and ext in _JS_EXTS
+        ):
             declarator = self.parser.declared_name(node, leaf).parent
             value = declarator.child_by_field_name("value")
             if value is not None:
@@ -1561,7 +1752,9 @@ class Applier:
                 raise cannot("a `declare` declaration cannot have one")
             return self._added_value(node)
         if node.type in ("var_spec", "const_spec") and ext == ".go":
-            names = [c for c in node.children_by_field_name("name") if c.type == "identifier"]
+            names = [
+                c for c in node.children_by_field_name("name") if c.type == "identifier"
+            ]
             k = next(i for i, n in enumerate(names) if self.parser.node_text(n) == leaf)
             value = node.child_by_field_name("value")
             if value is None:
@@ -1585,7 +1778,10 @@ class Applier:
             if len(values) != len(names):
                 raise shared
             return values[k].start_byte, values[k].end_byte, ""
-        if node.type in ("field_declaration", "constant_declaration") and ext == ".java":
+        if (
+            node.type in ("field_declaration", "constant_declaration")
+            and ext == ".java"
+        ):
             declarator = self.parser.declared_name(node, leaf).parent
             value = declarator.child_by_field_name("value")
             if value is not None:
@@ -1607,9 +1803,14 @@ class Applier:
                 value = node.child_by_field_name("value")
                 if value is not None:
                     return value.start_byte, self._macro_value_end(value), ""
-                after = node.child_by_field_name("parameters") or node.child_by_field_name("name")
+                after = node.child_by_field_name(
+                    "parameters"
+                ) or node.child_by_field_name("name")
                 return after.end_byte, after.end_byte, " "
-            if node.type in ("declaration", "field_declaration") and not self._declares_c_function(node, target):
+            if node.type in (
+                "declaration",
+                "field_declaration",
+            ) and not self._declares_c_function(node, target):
                 return self._c_declared_value(node, target, shared, cannot)
         raise ApplierError(
             f"'{target}' is {self._value_kind(node, target)}, which has no value (replace_value is for keys and "
@@ -1623,11 +1824,16 @@ class Applier:
         iota`, `B`, `C`), so a value for `spec` would be theirs too."""
         names = []
         sibling = spec.next_named_sibling
-        while sibling is not None and (sibling.type == "comment" or sibling.type == "const_spec"):
+        while sibling is not None and (
+            sibling.type == "comment" or sibling.type == "const_spec"
+        ):
             if sibling.type == "const_spec":
                 if sibling.child_by_field_name("value") is not None:
                     break
-                names.extend(self.parser.node_text(n) for n in sibling.children_by_field_name("name"))
+                names.extend(
+                    self.parser.node_text(n)
+                    for n in sibling.children_by_field_name("name")
+                )
             sibling = sibling.next_named_sibling
         return names
 
@@ -1640,9 +1846,15 @@ class Applier:
         bang = next((c for c in node.children if c.type == "!"), None)
         if bang is None:
             return end, end, " = "
-        return bang.start_byte, end, self.parser.source_bytes[bang.end_byte : end].decode("utf-8") + " = "
+        return (
+            bang.start_byte,
+            end,
+            self.parser.source_bytes[bang.end_byte : end].decode("utf-8") + " = ",
+        )
 
-    def _c_declared_value(self, node, target: str, shared: ApplierError, cannot) -> tuple[int, int, str]:
+    def _c_declared_value(
+        self, node, target: str, shared: ApplierError, cannot
+    ) -> tuple[int, int, str]:
         """_declared_value for a C/C++ variable or field: the value of the
         declarator of `node` that declares the target, or the empty range
         after that declarator (and a C++ bit-field's width) where it has
@@ -1655,12 +1867,23 @@ class Applier:
         if node.type == "declaration":
             if declarator.type == "init_declarator":
                 binding = declarator.child_by_field_name("declarator")
-                if binding is not None and binding.type == "structured_binding_declarator":
+                if (
+                    binding is not None
+                    and binding.type == "structured_binding_declarator"
+                ):
                     raise shared
                 direct = not any(c.type == "=" for c in declarator.children)
-                return self._initializer(declarator.child_by_field_name("value"), direct)
-            if any(c.type == "storage_class_specifier" and self.parser.node_text(c) == "extern" for c in node.children):
-                raise cannot("an `extern` declaration takes none: the variable's definition holds its value")
+                return self._initializer(
+                    declarator.child_by_field_name("value"), direct
+                )
+            if any(
+                c.type == "storage_class_specifier"
+                and self.parser.node_text(c) == "extern"
+                for c in node.children
+            ):
+                raise cannot(
+                    "an `extern` declaration takes none: the variable's definition holds its value"
+                )
             return declarator.end_byte, declarator.end_byte, " = "
         if self.parser.ext in C_EXTS:
             raise cannot("a field of a C struct cannot have one")
@@ -1737,7 +1960,11 @@ class Applier:
         if node.type == "decorated_definition":
             node = node.child_by_field_name("definition") or node
         _, functions, _ = self.parser.target_types()
-        if node.type in functions or node.type in _BODILESS_FUNCTIONS or self._declares_c_function(node, target):
+        if (
+            node.type in functions
+            or node.type in _BODILESS_FUNCTIONS
+            or self._declares_c_function(node, target)
+        ):
             return "a function"
         if node.type in _C_TYPE_SPECIFIERS and node.child_by_field_name("body") is None:
             return self._symbol_kind(node, target)
@@ -1801,9 +2028,16 @@ class Applier:
             # moves to a line of its own (_rebuild_body).
             if not self._starts_line(clause.start_byte):
                 return self._rebuild_body(func_node, block_node, content)
-            before = [c for c in block_node.named_children if c.end_byte <= clause.start_byte]
+            before = [
+                c for c in block_node.named_children if c.end_byte <= clause.start_byte
+            ]
             if all("comment" in c.type for c in before):
-                start_line = self.parser.source_bytes.count(b"\n", 0, self._body_opening(func_node, block_node)) + 1
+                start_line = (
+                    self.parser.source_bytes.count(
+                        b"\n", 0, self._body_opening(func_node, block_node)
+                    )
+                    + 1
+                )
                 code_end = clause.start_point[0]
             else:
                 code_end = self._last_row(before[-1]) + 1
@@ -1814,14 +2048,22 @@ class Applier:
         # comment; an empty body (`{` and `}` on lines of their own, maybe
         # with blank lines between them) is one level deeper than the line
         # the function starts on.
-        first = next((line for line in self.lines[start_line:code_end] if line.strip()), None)
+        first = next(
+            (line for line in self.lines[start_line:code_end] if line.strip()), None
+        )
         if first is not None:
             target_indent = self._get_indent(first)
         else:
-            unit = self._indent_unit({".py": "    ", ".java": "    ", ".go": "\t"}.get(self.parser.ext, "  "))
-            target_indent = self._get_indent(self.lines[func_node.start_point[0]]) + unit
+            unit = self._indent_unit(
+                {".py": "    ", ".java": "    ", ".go": "\t"}.get(self.parser.ext, "  ")
+            )
+            target_indent = (
+                self._get_indent(self.lines[func_node.start_point[0]]) + unit
+            )
 
-        content_lines = self._reindent(self._tabbed(_content_lines(content), target_indent), target_indent)
+        content_lines = self._reindent(
+            self._tabbed(_content_lines(content), target_indent), target_indent
+        )
 
         self.lines = self.lines[:start_line] + content_lines + self.lines[end_line:]
         return self._save()
@@ -1834,9 +2076,12 @@ class Applier:
         ext = self.parser.ext
         if ext not in (".py", ".rb"):
             return body.start_byte + 1
-        limit = body.start_byte if body is not None else func_node.children[-1].start_byte
+        limit = (
+            body.start_byte if body is not None else func_node.children[-1].start_byte
+        )
         head = [
-            c for c in func_node.children
+            c
+            for c in func_node.children
             if c.end_byte <= limit and c.type != ";" and "comment" not in c.type
         ]
         if ext == ".py":
@@ -1854,7 +2099,9 @@ class Applier:
         stmts = [c for c in body.named_children if "comment" not in c.type]
         if len(stmts) == 1 and stmts[0].type == "statement_list":
             stmts = [c for c in stmts[0].named_children if "comment" not in c.type]
-        open_row = self.parser.source_bytes.count(b"\n", 0, self._body_opening(func_node, body))
+        open_row = self.parser.source_bytes.count(
+            b"\n", 0, self._body_opening(func_node, body)
+        )
         if stmts and stmts[0].start_point[0] == open_row:
             return True
         ext = self.parser.ext
@@ -1862,8 +2109,14 @@ class Applier:
             return False
         if ext == ".rb":
             end = func_node.children[-1]
-            return bool(stmts) and end.type == "end" and body.end_point[0] == end.start_point[0]
-        return body.start_point[0] == body.end_point[0] or bool(stmts and stmts[-1].end_point[0] == body.end_point[0])
+            return (
+                bool(stmts)
+                and end.type == "end"
+                and body.end_point[0] == end.start_point[0]
+            )
+        return body.start_point[0] == body.end_point[0] or bool(
+            stmts and stmts[-1].end_point[0] == body.end_point[0]
+        )
 
     def _rebuild_body(self, func_node, body, content: str) -> str:
         """
@@ -1883,13 +2136,17 @@ class Applier:
         ext = self.parser.ext
         src = self.parser.source_bytes
         base = self._get_indent(self.lines[func_node.start_point[0]])
-        unit = self._indent_unit({".py": "    ", ".java": "    ", ".go": "\t"}.get(ext, "  "))
+        unit = self._indent_unit(
+            {".py": "    ", ".java": "    ", ".go": "\t"}.get(ext, "  ")
+        )
         lines = _content_lines(content)
         while lines and not lines[0].strip():
             lines.pop(0)
         while lines and not lines[-1].strip():
             lines.pop()
-        text = "\n".join(self._reindent(self._tabbed(lines, base + unit), base + unit)).encode("utf-8")
+        text = "\n".join(
+            self._reindent(self._tabbed(lines, base + unit), base + unit)
+        ).encode("utf-8")
         opening = self._body_opening(func_node, body)
         if ext == ".py":
             # The comments after the last statement on its line (`def b():
@@ -1898,7 +2155,9 @@ class Applier:
             tail = [
                 c
                 for c in body.children
-                if "comment" in c.type and c.start_byte >= last.end_byte and c.start_point[0] == last.end_point[0]
+                if "comment" in c.type
+                and c.start_byte >= last.end_byte
+                and c.start_point[0] == last.end_point[0]
             ]
             end, comment = last.end_byte, b""
             if tail:
@@ -1908,15 +2167,26 @@ class Applier:
                 comment = src[start:end]
             self._write_bytes(src[:opening] + comment + b"\n" + text + src[end:])
             return "Update successful"
-        close = func_node.children[-1].start_byte if ext == ".rb" else self._code_end(body) - 1
+        close = (
+            func_node.children[-1].start_byte
+            if ext == ".rb"
+            else self._code_end(body) - 1
+        )
         clause = self._ruby_clause(body)
-        if clause is not None and self._ruby_clause(self._ruby_method_body(content)) is None:
+        if (
+            clause is not None
+            and self._ruby_clause(self._ruby_method_body(content)) is None
+        ):
             # A Ruby method's rescue, else and ensure clauses stay, from a
             # line of their own on (see replace_function_body).
             close = clause.start_byte
         line_end = src.find(b"\n", opening)
         # An empty Ruby method on one line has no body node (_empty_method).
-        code = next((c for c in body.named_children if "comment" not in c.type), None) if body is not None else None
+        code = (
+            next((c for c in body.named_children if "comment" not in c.type), None)
+            if body is not None
+            else None
+        )
         if 0 <= line_end < close and (code is None or code.start_byte > line_end):
             opening = line_end
         tail = src[close:]
@@ -1924,7 +2194,9 @@ class Applier:
             # Clauses that share lines with their code or the `end` are
             # rebuilt over lines of their own too (_ruby_clause_lines).
             tail = self._ruby_clause_lines(func_node, body, base, unit) or tail
-        self._write_bytes(src[:opening] + b"\n" + text + b"\n" + base.encode("utf-8") + tail)
+        self._write_bytes(
+            src[:opening] + b"\n" + text + b"\n" + base.encode("utf-8") + tail
+        )
         return "Update successful"
 
     def add_method(self, class_target: str, content: str) -> str:
@@ -1953,11 +2225,31 @@ class Applier:
 
             insert_line = target_node.end_point[0] + 1
             # gofmt indents with tabs.
-            content_lines = self._tabbed(_content_lines(content), "", range(target_node.start_point[0], insert_line))
+            content_lines = self._tabbed(
+                _content_lines(content),
+                "",
+                range(target_node.start_point[0], insert_line),
+            )
             # A blank line between the method and the code on each side.
-            sep_before = [""] if insert_line - 1 >= 0 and insert_line - 1 < len(self.lines) and self.lines[insert_line - 1].strip() else []
-            sep_after = [""] if insert_line < len(self.lines) and self.lines[insert_line].strip() else []
-            self.lines = self.lines[:insert_line] + sep_before + content_lines + sep_after + self.lines[insert_line:]
+            sep_before = (
+                [""]
+                if insert_line - 1 >= 0
+                and insert_line - 1 < len(self.lines)
+                and self.lines[insert_line - 1].strip()
+                else []
+            )
+            sep_after = (
+                [""]
+                if insert_line < len(self.lines) and self.lines[insert_line].strip()
+                else []
+            )
+            self.lines = (
+                self.lines[:insert_line]
+                + sep_before
+                + content_lines
+                + sep_after
+                + self.lines[insert_line:]
+            )
             return self._save()
 
         body = node.child_by_field_name("body")
@@ -1982,7 +2274,9 @@ class Applier:
         declaration would go with them (_declared_with). In a JSON, YAML or
         TOML file it is refused for delete_key (_refuse_config).
         """
-        self._refuse_config("delete_symbol", target, f"delete_key to remove '{target}' with its value")
+        self._refuse_config(
+            "delete_symbol", target, f"delete_key to remove '{target}' with its value"
+        )
         node = self.parser.find_node_by_name(target)
         if not node:
             raise ApplierError(f"Target '{target}' not found")
@@ -1990,7 +2284,11 @@ class Applier:
         if others:
             name = self.parser.target_leaf(target)
             quoted = [f"'{other}'" for other in others]
-            listed = quoted[0] if len(quoted) == 1 else f"{', '.join(quoted[:-1])} and {quoted[-1]}"
+            listed = (
+                quoted[0]
+                if len(quoted) == 1
+                else f"{', '.join(quoted[:-1])} and {quoted[-1]}"
+            )
             raise ApplierError(
                 f"'{name}' is declared together with {listed} in one declaration, so "
                 f"delete_symbol would delete {'it' if len(others) == 1 else 'them'} too. Give "
@@ -2004,7 +2302,9 @@ class Applier:
         first, last = self._symbol_unit(node)
         before, separator, after = self._line_sharing(first, last)
         if before or after:
-            return self._delete_inline(first, last, separator, before, after, include_leading_comments)
+            return self._delete_inline(
+                first, last, separator, before, after, include_leading_comments
+            )
         start_line = first.start_point[0]
         end_line = self._rows_below(first, last, separator)
 
@@ -2021,7 +2321,9 @@ class Applier:
         elif comment is not None:
             src = self.parser.source_bytes
             line_start = src.rfind(b"\n", 0, first.start_byte) + 1
-            self.lines[start_line] = src[line_start : first.start_byte].decode("utf-8").rstrip(" \t")
+            self.lines[start_line] = (
+                src[line_start : first.start_byte].decode("utf-8").rstrip(" \t")
+            )
             start_line += 1
 
         start_line, end_line = self._separator_lines(first, last, start_line, end_line)
@@ -2040,8 +2342,12 @@ class Applier:
         struct N {...} Node;`), unless a typedef gives it its own name
         (`typedef struct Node {...} Node;`).
         """
-        declaration = self._symbol_unit(node)[0] if node.type in _C_TYPE_SPECIFIERS else node
-        names = [self.parser.symbol_name(n) for n in self.parser.declared_names(declaration)]
+        declaration = (
+            self._symbol_unit(node)[0] if node.type in _C_TYPE_SPECIFIERS else node
+        )
+        names = [
+            self.parser.symbol_name(n) for n in self.parser.declared_names(declaration)
+        ]
         tag = self._defined_tag(declaration)
         if tag is not None and tag not in names:
             names.insert(0, tag)
@@ -2065,12 +2371,18 @@ class Applier:
         ):
             return None
         kind = declaration.child_by_field_name("type")
-        if kind is None or kind.type not in _C_TYPE_SPECIFIERS or kind.child_by_field_name("body") is None:
+        if (
+            kind is None
+            or kind.type not in _C_TYPE_SPECIFIERS
+            or kind.child_by_field_name("body") is None
+        ):
             return None
         name = kind.child_by_field_name("name")
         return self.parser.node_text(name) if name is not None else None
 
-    def _check_declared_with(self, target: str, others: list[str], new_bytes: bytes) -> None:
+    def _check_declared_with(
+        self, target: str, others: list[str], new_bytes: bytes
+    ) -> None:
         """
         Refuse replace_function on `target` when the file's text would
         become `new_bytes` without `others`, the names declared together
@@ -2084,7 +2396,9 @@ class Applier:
             return
         # The others are in the target's container, its keyword and
         # parameter types not theirs.
-        prefix = "".join(part + "." for part in self.parser.parse_target(target).parts[:-1])
+        prefix = "".join(
+            part + "." for part in self.parser.parse_target(target).parts[:-1]
+        )
         parser = self.parser
         saved = parser.tree, parser.source_bytes
         lost = []
@@ -2102,7 +2416,11 @@ class Applier:
             return
         name = self.parser.target_leaf(target)
         quoted = [f"'{other}'" for other in lost]
-        listed = quoted[0] if len(quoted) == 1 else f"{', '.join(quoted[:-1])} and {quoted[-1]}"
+        listed = (
+            quoted[0]
+            if len(quoted) == 1
+            else f"{', '.join(quoted[:-1])} and {quoted[-1]}"
+        )
         raise ApplierError(
             f"'{name}' is declared together with {listed} in one declaration, which replace_function "
             f"replaces whole (read_symbol shows it), and the content would drop "
@@ -2110,7 +2428,15 @@ class Applier:
             "with your normal edit tool."
         )
 
-    def _delete_inline(self, first, last, separator, before: bool, after: bool, include_leading_comments: bool) -> str:
+    def _delete_inline(
+        self,
+        first,
+        last,
+        separator,
+        before: bool,
+        after: bool,
+        include_leading_comments: bool,
+    ) -> str:
         """
         delete_symbol for a symbol, first..last, that shares its first line
         (`before`) or its last line (`after`) with other code: its text is cut
@@ -2177,7 +2503,10 @@ class Applier:
             comment_range = self._find_leading_comment_range(row)
             if comment_range is not None:
                 # Whole comment lines go; the symbol's indentation stays.
-                comment_start = sum(len(line.encode("utf-8")) + 1 for line in self.lines[: comment_range[0]])
+                comment_start = sum(
+                    len(line.encode("utf-8")) + 1
+                    for line in self.lines[: comment_range[0]]
+                )
                 head = src[:comment_start] + src[line_start:start]
         self._write_bytes(head + gap + src[end:])
         return "Update successful"
@@ -2194,7 +2523,11 @@ class Applier:
         the body above them; a blank line, a line with code and a comment at
         the symbol's own indentation or less end them.
         """
-        end = separator if separator is not None and separator.start_point[0] == last.end_point[0] else last
+        end = (
+            separator
+            if separator is not None and separator.start_point[0] == last.end_point[0]
+            else last
+        )
         row = max(self._last_row(last), self._trailing_comment(end)[1]) + 1
         indent = self._get_indent(self.lines[first.start_point[0]])
         src, root = self.parser.source_bytes, self.parser.tree.root_node
@@ -2212,7 +2545,9 @@ class Applier:
             row = node.end_point[0] + 1
         return row
 
-    def _separator_lines(self, first, last, start_line: int, end_line: int) -> tuple[int, int]:
+    def _separator_lines(
+        self, first, last, start_line: int, end_line: int
+    ) -> tuple[int, int]:
         """
         For delete_symbol: the lines [start_line, end_line) that the symbol
         spanning nodes first..last takes up, widened by the blank lines that
@@ -2228,10 +2563,14 @@ class Applier:
         # Only spaces and tabs make a line blank: a form feed line (a Python
         # page break) is the file's text and stays.
         before = 0
-        while start_line - before > 0 and not self.lines[start_line - before - 1].strip(" \t"):
+        while start_line - before > 0 and not self.lines[start_line - before - 1].strip(
+            " \t"
+        ):
             before += 1
         after = 0
-        while end_line + after < len(self.lines) and not self.lines[end_line + after].strip(" \t"):
+        while end_line + after < len(self.lines) and not self.lines[
+            end_line + after
+        ].strip(" \t"):
             after += 1
         # The node whose parent holds the symbol's siblings: past wrappers
         # that hold nothing else (a Go type_declaration around its one
@@ -2247,7 +2586,10 @@ class Applier:
             unit = unit.parent
         siblings = unit.parent.named_children if unit.parent is not None else []
 
-        above = any(self._last_row(s) < start_line and s.type != "access_specifier" for s in siblings)
+        above = any(
+            self._last_row(s) < start_line and s.type != "access_specifier"
+            for s in siblings
+        )
         below = any(s.start_point[0] >= end_line for s in siblings)
         if not above:
             end_line += after
@@ -2289,7 +2631,10 @@ class Applier:
         while head < min(len(lines), len(read)) and lines[head] is read[head]:
             head += 1
         tail = 0
-        while tail < min(len(lines), len(read)) - head and lines[-1 - tail] is read[-1 - tail]:
+        while (
+            tail < min(len(lines), len(read)) - head
+            and lines[-1 - tail] is read[-1 - tail]
+        ):
             tail += 1
         # Only lines with a line break count: not a last one without.
         if tail and not self.parser.final_newline:
@@ -2375,10 +2720,22 @@ class Applier:
         while head < min(len(old), len(new), heads) and old[head] == new[head]:
             head += 1
         tail = 0
-        while tail < min(min(len(old), len(new)) - head, tails) and old[-1 - tail] == new[-1 - tail]:
+        while (
+            tail < min(min(len(old), len(new)) - head, tails)
+            and old[-1 - tail] == new[-1 - tail]
+        ):
             tail += 1
-        result = breaks[:head] + [self.parser.newline] * (len(new) - head - tail) + breaks[len(old) - tail :]
-        matcher = difflib.SequenceMatcher(None, old[head : len(old) - tail], new[head : len(new) - tail], autojunk=False)
+        result = (
+            breaks[:head]
+            + [self.parser.newline] * (len(new) - head - tail)
+            + breaks[len(old) - tail :]
+        )
+        matcher = difflib.SequenceMatcher(
+            None,
+            old[head : len(old) - tail],
+            new[head : len(new) - tail],
+            autojunk=False,
+        )
         for tag, i1, i2, j1, j2 in matcher.get_opcodes():
             i1, i2, j1, j2 = i1 + head, i2 + head, j1 + head, j2 + head
             if tag == "equal":
@@ -2390,7 +2747,9 @@ class Applier:
                 result[j1:j2] = [replaced.pop()] * (j2 - j1)
             elif len(around) == 1:
                 result[j1:j2] = [around.pop()] * (j2 - j1)
-        return "".join(line + line_break for line, line_break in zip(new, result)) + rest
+        return (
+            "".join(line + line_break for line, line_break in zip(new, result)) + rest
+        )
 
     def _check_syntax(self, new_bytes: bytes) -> None:
         """
@@ -2496,7 +2855,11 @@ class Applier:
         """Return the AST node types that represent import statements for this file's language."""
         ext = self.parser.ext
         if ext == ".py":
-            return ("import_statement", "import_from_statement", "future_import_statement")
+            return (
+                "import_statement",
+                "import_from_statement",
+                "future_import_statement",
+            )
         if ext in (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"):
             return ("import_statement",)
         if ext in (".c", ".h", ".cpp", ".cc", ".cxx", ".hpp", ".hxx", ".hh"):
@@ -2539,7 +2902,9 @@ class Applier:
         """
         valid_types = self._import_node_types()
         if not valid_types:
-            raise ApplierError(f"add_import is not supported for file type {self.parser.ext}")
+            raise ApplierError(
+                f"add_import is not supported for file type {self.parser.ext}"
+            )
 
         # Go-specific: if there's a parenthesized import block, insert INSIDE it
         # rather than as a new bare line after `)` (which would be a syntax error
@@ -2562,7 +2927,9 @@ class Applier:
         if groups:
             insert_line = self._import_line(*self._import_place(groups, import_text))
             if not self._future_after_code(import_text, insert_line):
-                self.lines = self.lines[:insert_line] + [import_text] + self.lines[insert_line:]
+                self.lines = (
+                    self.lines[:insert_line] + [import_text] + self.lines[insert_line:]
+                )
                 return self._save()
 
         # The first import, or a Python `from __future__` import that its
@@ -2577,14 +2944,28 @@ class Applier:
         gap = 0
         if rest:
             nodes = self.parser.tree.root_node.named_children
-            code = next((c for c in nodes if c.start_point[0] >= at and "comment" not in c.type), None)
-            pep8 = self.parser.ext == ".py" and code is not None and code.type in (
-                "function_definition",
-                "class_definition",
-                "decorated_definition",
+            code = next(
+                (
+                    c
+                    for c in nodes
+                    if c.start_point[0] >= at and "comment" not in c.type
+                ),
+                None,
+            )
+            pep8 = (
+                self.parser.ext == ".py"
+                and code is not None
+                and code.type
+                in (
+                    "function_definition",
+                    "class_definition",
+                    "decorated_definition",
+                )
             )
             gap = max(blank, 2 if pep8 else 1)
-        self.lines = before + ([""] if before else []) + [import_text] + [""] * gap + rest
+        self.lines = (
+            before + ([""] if before else []) + [import_text] + [""] * gap + rest
+        )
         return self._save()
 
     def _future_after_code(self, import_text: str, row: int) -> bool:
@@ -2592,14 +2973,25 @@ class Applier:
         would follow code, which Python refuses (and ast.parse lets
         through): a statement other than the module docstring and other
         __future__ imports, comments aside, starts above that line."""
-        if self.parser.ext != ".py" or not re.match(r"from\s+__future__\s+import\b", import_text.strip()):
+        if self.parser.ext != ".py" or not re.match(
+            r"from\s+__future__\s+import\b", import_text.strip()
+        ):
             return False
         code = [
             c
             for c in self._top_level_nodes()
-            if c.start_point[0] < row and "comment" not in c.type and c.type != "future_import_statement"
+            if c.start_point[0] < row
+            and "comment" not in c.type
+            and c.type != "future_import_statement"
         ]
-        first = next((c for c in self.parser.tree.root_node.named_children if "comment" not in c.type), None)
+        first = next(
+            (
+                c
+                for c in self.parser.tree.root_node.named_children
+                if "comment" not in c.type
+            ),
+            None,
+        )
         if code and code[0] == first and self._string_statement(first):
             code = code[1:]
         return bool(code)
@@ -2659,7 +3051,9 @@ class Applier:
 
         def shared(info) -> int:
             count = 0
-            while count < min(len(path), len(info[1])) and path[count] == info[1][count]:
+            while (
+                count < min(len(path), len(info[1])) and path[count] == info[1][count]
+            ):
                 count += 1
             return count
 
@@ -2675,7 +3069,14 @@ class Applier:
             return groups[-1], len(groups[-1])
         best = max(
             fitting,
-            key=lambda i: (max(shared(info) for info in infos[i] if info is not None and info[0] == kind), -i),
+            key=lambda i: (
+                max(
+                    shared(info)
+                    for info in infos[i]
+                    if info is not None and info[0] == kind
+                ),
+                -i,
+            ),
         )
         group, group_infos = groups[best], infos[best]
         index = None
@@ -2692,9 +3093,17 @@ class Applier:
             and group_infos[index][0] == "C"
         ):
             index += 1
-        futures = [i for i, info in enumerate(group_infos) if info is not None and info[0] == "future"]
+        futures = [
+            i
+            for i, info in enumerate(group_infos)
+            if info is not None and info[0] == "future"
+        ]
         if futures:
-            index = min(index, futures[-1] + 1) if kind == "future" else max(index, futures[-1] + 1)
+            index = (
+                min(index, futures[-1] + 1)
+                if kind == "future"
+                else max(index, futures[-1] + 1)
+            )
         return group, index
 
     def _new_import_info(self, import_text: str):
@@ -2702,10 +3111,16 @@ class Applier:
         `"fmt"`), None when the text is not one import."""
         text = import_text.strip()
         if self.parser.ext == ".go":
-            text = "package p\n" + (text if re.match(r"import\b", text) else f"import {text}")
+            text = "package p\n" + (
+                text if re.match(r"import\b", text) else f"import {text}"
+            )
         data = (text + "\n").encode("utf-8")
         root = self.parser.parse(data).root_node
-        nodes = [c for c in root.named_children if "comment" not in c.type and c.type != "package_clause"]
+        nodes = [
+            c
+            for c in root.named_children
+            if "comment" not in c.type and c.type != "package_clause"
+        ]
         if len(nodes) != 1 or first_syntax_error(root) is not None:
             return None
         return self._import_info(nodes[0], data)
@@ -2738,7 +3153,9 @@ class Applier:
             if node.type == "future_import_statement":
                 module = "__future__"
             elif node.type in ("import_statement", "import_from_statement"):
-                name = node.child_by_field_name("name" if node.type == "import_statement" else "module_name")
+                name = node.child_by_field_name(
+                    "name" if node.type == "import_statement" else "module_name"
+                )
                 if name is not None and name.type == "aliased_import":
                     name = name.child_by_field_name("name")
                 if name is None:
@@ -2747,7 +3164,9 @@ class Applier:
             else:
                 return None
             dots = len(module) - len(module.lstrip("."))
-            path = ([module[:dots]] if dots else []) + [part for part in module[dots:].split(".") if part]
+            path = ([module[:dots]] if dots else []) + [
+                part for part in module[dots:].split(".") if part
+            ]
             if dots:
                 kind = "local"
             elif path[0] == "__future__":
@@ -2756,19 +3175,45 @@ class Applier:
                 kind = "stdlib" if path[0] in sys.stdlib_module_names else "other"
             first = 0 if kind == "future" else 1
             name_key = (_natural(module.lower()), module)
-            return kind, path, ((first, node.type != "import_statement", name_key), (first, name_key))
+            return (
+                kind,
+                path,
+                ((first, node.type != "import_statement", name_key), (first, name_key)),
+            )
         if ext in _JS_EXTS:
             source = None
             if node.type == "import_statement":
-                clause = next((c for c in node.named_children if c.type == "import_require_clause"), node)
+                clause = next(
+                    (
+                        c
+                        for c in node.named_children
+                        if c.type == "import_require_clause"
+                    ),
+                    node,
+                )
                 source = clause.child_by_field_name("source")
             else:
                 stack = [node]
                 while stack and source is None:
                     n = stack.pop()
-                    function, arguments = n.child_by_field_name("function"), n.child_by_field_name("arguments")
-                    if n.type == "call_expression" and function is not None and text(function) == "require":
-                        strings = [c for c in arguments.named_children if "comment" not in c.type] if arguments is not None else []
+                    function, arguments = (
+                        n.child_by_field_name("function"),
+                        n.child_by_field_name("arguments"),
+                    )
+                    if (
+                        n.type == "call_expression"
+                        and function is not None
+                        and text(function) == "require"
+                    ):
+                        strings = (
+                            [
+                                c
+                                for c in arguments.named_children
+                                if "comment" not in c.type
+                            ]
+                            if arguments is not None
+                            else []
+                        )
                         source = strings[0] if len(strings) == 1 else None
                     stack.extend(reversed(n.named_children))
             if source is None or source.type not in ("string", "template_string"):
@@ -2777,7 +3222,11 @@ class Applier:
             relative = path.startswith(("./", "../")) or path in (".", "..")
             return (node.type != "import_statement", relative), path.split("/"), (path,)
         if ext in C_EXTS + CPP_EXTS:
-            path = node.child_by_field_name("path") if node.type == "preproc_include" else None
+            path = (
+                node.child_by_field_name("path")
+                if node.type == "preproc_include"
+                else None
+            )
             if path is None or path.type not in ("system_lib_string", "string_literal"):
                 return None
             written = text(path)
@@ -2785,26 +3234,48 @@ class Applier:
         if ext == ".go":
             spec = node
             if node.type == "import_declaration":
-                spec = next((c for c in node.named_children if c.type == "import_spec"), None)
-            path = spec.child_by_field_name("path") if spec is not None and spec.type == "import_spec" else None
+                spec = next(
+                    (c for c in node.named_children if c.type == "import_spec"), None
+                )
+            path = (
+                spec.child_by_field_name("path")
+                if spec is not None and spec.type == "import_spec"
+                else None
+            )
             if path is None:
                 return None
             written = _unquote(text(path))
             parts = written.split("/")
             return ("C" if written == "C" else "." not in parts[0]), parts, (written,)
         if ext == ".java":
-            name = next((c for c in node.named_children if c.type in ("scoped_identifier", "identifier")), None)
+            name = next(
+                (
+                    c
+                    for c in node.named_children
+                    if c.type in ("scoped_identifier", "identifier")
+                ),
+                None,
+            )
             if node.type != "import_declaration" or name is None:
                 return None
             parts = [part.strip() for part in text(name).split(".")]
             if any(c.type == "asterisk" for c in node.named_children):
                 parts.append("*")
-            return any(c.type == "static" for c in node.children), parts, (".".join(parts),)
+            return (
+                any(c.type == "static" for c in node.children),
+                parts,
+                (".".join(parts),),
+            )
         if ext == ".rb":
-            method, arguments = node.child_by_field_name("method"), node.child_by_field_name("arguments")
+            method, arguments = (
+                node.child_by_field_name("method"),
+                node.child_by_field_name("arguments"),
+            )
             if node.type != "call" or method is None or arguments is None:
                 return None
-            string = next((c for c in arguments.named_children if c.type == "string"), None)
+            string = next(
+                (c for c in arguments.named_children if c.type == "string"), None
+            )
             if string is None:
                 return None
             path = _unquote(text(string))
@@ -2840,7 +3311,11 @@ class Applier:
         """
         top, row = None, node.start_point[0]
         above = node.prev_named_sibling
-        while above is not None and "comment" in above.type and above.start_point[0] > floor:
+        while (
+            above is not None
+            and "comment" in above.type
+            and above.start_point[0] > floor
+        ):
             if directives_only and not (
                 self._last_row(above) == row - 1
                 and self._starts_line(above.start_byte)
@@ -2869,7 +3344,7 @@ class Applier:
         stripped = import_text.strip()
         # Callers may pass either `import "foo"` or just `"foo"`; strip the keyword.
         if stripped.startswith("import "):
-            spec_text = stripped[len("import "):].strip()
+            spec_text = stripped[len("import ") :].strip()
         else:
             spec_text = stripped
 
@@ -2888,7 +3363,10 @@ class Applier:
             src = self.parser.source_bytes
             at, text = spec_list_node.end_byte - 1, spec_text
             if specs:
-                groups = self._import_groups(spec_list_node.named_children, lambda node: node.type == "import_spec")
+                groups = self._import_groups(
+                    spec_list_node.named_children,
+                    lambda node: node.type == "import_spec",
+                )
                 group, index = self._import_place(groups, spec_text)
                 if index < len(group):
                     at, text = group[index].start_byte, f"{spec_text}; "
@@ -2902,7 +3380,9 @@ class Applier:
         # (and not below the `)` that closes the last spec's line).
         line = spec_list_node.end_point[0]
         if any(c.type == "import_spec" for c in spec_list_node.named_children):
-            groups = self._import_groups(spec_list_node.named_children, lambda node: node.type == "import_spec")
+            groups = self._import_groups(
+                spec_list_node.named_children, lambda node: node.type == "import_spec"
+            )
             line = min(line, self._import_line(*self._import_place(groups, spec_text)))
         self.lines = self.lines[:line] + ["\t" + spec_text] + self.lines[line:]
         return self._save()
@@ -2933,7 +3413,9 @@ class Applier:
         self.lines = _split_lines(self.parser.source_code)
         self._read_lines = tuple(self.lines)
 
-    def _write_bytes(self, new_bytes: bytes, span: tuple[int, int] | None = None) -> None:
+    def _write_bytes(
+        self, new_bytes: bytes, span: tuple[int, int] | None = None
+    ) -> None:
         """Write new LF source bytes to disk (via _write_text) and refresh
         parser state. `span`, when given, is the bytes [start, end) of the
         file that the edit replaced, all else being as it was: the lines
@@ -2947,7 +3429,9 @@ class Applier:
             suffix = len(src) - end
             tail = src.count(b"\n", end)
             whole = (end == 0 or src[end - 1 : end] == b"\n") and (
-                len(new_bytes) == suffix or new_bytes[len(new_bytes) - suffix - 1 : len(new_bytes) - suffix] == b"\n"
+                len(new_bytes) == suffix
+                or new_bytes[len(new_bytes) - suffix - 1 : len(new_bytes) - suffix]
+                == b"\n"
             )
             kept = (src.count(b"\n", 0, start), tail if whole else max(tail - 1, 0))
         self._write_text(new_bytes.decode("utf-8"), kept)
@@ -3040,17 +3524,22 @@ class Applier:
                 edits.append((target.start_byte, target.start_byte, f"{entry}, "))
             else:
                 indent = src[start : target.start_byte].decode("utf-8")
-                floor = self._last_row(entries[at - 1]) if at else open_brace.end_point[0]
+                floor = (
+                    self._last_row(entries[at - 1]) if at else open_brace.end_point[0]
+                )
                 top = self._comments_above(target, floor, directives_only=not at)
                 if top is not None:
                     start = top.start_byte - top.start_point[1]
-                edits.append((start, start, f"{indent}{self._with_separator(entry, ',')}\n"))
+                edits.append(
+                    (start, start, f"{indent}{self._with_separator(entry, ',')}\n")
+                )
         elif entries:
             last = entries[-1]
             after = [
                 c
                 for c in container.children
-                if c.start_byte >= last.end_byte and c.end_byte <= close_brace.start_byte
+                if c.start_byte >= last.end_byte
+                and c.end_byte <= close_brace.start_byte
             ]
             comma = after[0] if after and after[0].type == "," else None
             end = (comma or last).end_byte
@@ -3062,7 +3551,9 @@ class Applier:
             if close_brace.start_point[0] > row:
                 indent = self._own_line_indent(entries, inner_indent)
                 line_end = src.find(b"\n", end)
-                new_line = "\n" + indent + self._with_separator(entry, "," if comma else "")
+                new_line = (
+                    "\n" + indent + self._with_separator(entry, "," if comma else "")
+                )
                 edits.append((line_end, line_end, new_line))
                 if comma is None:
                     edits.append((last.end_byte, last.end_byte, ","))
@@ -3070,7 +3561,15 @@ class Applier:
                 # The bracket closes the last entry's line (`[1,\n     2]`):
                 # a new line at its indentation, the bracket after it.
                 indent = self._get_indent(self.lines[last.start_point[0]])
-                edits.append((end, end, "\n" + indent + self._with_separator(entry, "," if comma else "")))
+                edits.append(
+                    (
+                        end,
+                        end,
+                        "\n"
+                        + indent
+                        + self._with_separator(entry, "," if comma else ""),
+                    )
+                )
                 if comma is None:
                     edits.append((last.end_byte, last.end_byte, ","))
             elif comma is not None:
@@ -3138,7 +3637,9 @@ class Applier:
             return entry + mark
         return (code + mark.encode("utf-8") + data[len(code) :]).decode("utf-8")
 
-    def _duplicate_key(self, key: str, parent_target: str, value_target: str) -> ApplierError:
+    def _duplicate_key(
+        self, key: str, parent_target: str, value_target: str
+    ) -> ApplierError:
         """The error add_key raises for a key its container already has."""
 
         def quoted(text: str) -> str:
@@ -3155,7 +3656,9 @@ class Applier:
         says, and write the file."""
         self._write_bytes(self._entry_deleted(container, entries, idx))
 
-    def _entry_deleted(self, container, entries: list, idx: int, count: int = 1) -> bytes:
+    def _entry_deleted(
+        self, container, entries: list, idx: int, count: int = 1
+    ) -> bytes:
         """
         The source with entries[idx] deleted from a brace-, bracket- or
         parenthesis-delimited container (JSON object or array, Python dict
@@ -3178,7 +3681,11 @@ class Applier:
         """
         src = self.parser.source_bytes
         if count > 1:
-            entries = entries[:idx] + [_Span(entries[idx], entries[idx + count - 1])] + entries[idx + count :]
+            entries = (
+                entries[:idx]
+                + [_Span(entries[idx], entries[idx + count - 1])]
+                + entries[idx + count :]
+            )
         entry = entries[idx]
         open_brace, close_brace = container.children[0], container.children[-1]
         inner = container.children[1:-1]
@@ -3229,7 +3736,8 @@ class Applier:
         elif (starts_line or idx == 0) and idx + 1 < len(entries):
             cuts = [(entry.start_byte, entries[idx + 1].start_byte)]
         elif idx > 0 and not any(
-            "comment" in c.type and entries[idx - 1].end_byte <= c.start_byte < entry.start_byte
+            "comment" in c.type
+            and entries[idx - 1].end_byte <= c.start_byte < entry.start_byte
             for c in inner
         ):
             cuts = [(entries[idx - 1].end_byte, entry.end_byte)]
@@ -3244,7 +3752,8 @@ class Applier:
                 (
                     c
                     for c in inner
-                    if c.type == "," and entries[idx - 1].end_byte <= c.start_byte < entry.start_byte
+                    if c.type == ","
+                    and entries[idx - 1].end_byte <= c.start_byte < entry.start_byte
                 ),
                 None,
             )
@@ -3254,8 +3763,12 @@ class Applier:
                 # YAML wants the lines of a flow sequence indented past its key.
                 cuts.append((entry.start_byte, entry.end_byte))
             elif starts_line:
-                opener_line = src[src.rfind(b"\n", 0, container.start_byte) + 1 : container.start_byte]
-                indent = opener_line[: len(opener_line) - len(opener_line.lstrip(b" \t"))]
+                opener_line = src[
+                    src.rfind(b"\n", 0, container.start_byte) + 1 : container.start_byte
+                ]
+                indent = opener_line[
+                    : len(opener_line) - len(opener_line.lstrip(b" \t"))
+                ]
                 cuts.append((line_start, entry.end_byte, indent))
             else:
                 start = entry.start_byte
@@ -3309,7 +3822,9 @@ class Applier:
 
         pairs = [c for c in parent.named_children if c.type == "pair"]
         if any(self._json_key_name(p) == name for p in pairs):
-            raise self._duplicate_key(name, parent_target, _config_path(parent_target, name))
+            raise self._duplicate_key(
+                name, parent_target, _config_path(parent_target, name)
+            )
 
         self._insert_entry(
             parent,
@@ -3352,14 +3867,22 @@ class Applier:
                     c
                     for c in root.named_children
                     if c.type == "document"
-                    and any(ch.type in ("block_node", "flow_node") for ch in c.named_children)
+                    and any(
+                        ch.type in ("block_node", "flow_node")
+                        for ch in c.named_children
+                    )
                 ),
                 None,
             )
             content = None
             if doc is not None:
                 content = next(
-                    (c for c in doc.named_children if c.type in ("block_node", "flow_node")), None
+                    (
+                        c
+                        for c in doc.named_children
+                        if c.type in ("block_node", "flow_node")
+                    ),
+                    None,
                 )
         mapping = self.parser.yaml_mapping(content)
         if content is not None and mapping is None:
@@ -3372,8 +3895,13 @@ class Applier:
         entries = self.parser.yaml_entries(mapping)
         for entry in entries:
             key_node = self.parser.yaml_entry_key(entry)
-            if key_node is not None and self.parser.yaml_key_name(self.parser.node_text(key_node)) == name:
-                raise self._duplicate_key(key, parent_target, _config_path(parent_target, name))
+            if (
+                key_node is not None
+                and self.parser.yaml_key_name(self.parser.node_text(key_node)) == name
+            ):
+                raise self._duplicate_key(
+                    key, parent_target, _config_path(parent_target, name)
+                )
 
         new_entry = f"{key_text}: {value}"
         if mapping is None and pair is not None and pair.type != "block_mapping_pair":
@@ -3408,7 +3936,9 @@ class Applier:
             insert_line = len(self.lines)
             while insert_line and not self.lines[insert_line - 1].strip():
                 insert_line -= 1
-        self.lines = self.lines[:insert_line] + [indent + new_entry] + self.lines[insert_line:]
+        self.lines = (
+            self.lines[:insert_line] + [indent + new_entry] + self.lines[insert_line:]
+        )
         return self._save()
 
     def _fill_yaml_value(self, pair, content: str) -> str:
@@ -3428,13 +3958,20 @@ class Applier:
         src = self.parser.source_bytes
         lines = _content_lines(content)
         inline, below = content, []
-        if pair.type == "block_mapping_pair" and (len(lines) > 1 or _YAML_BLOCK_START.match(content)):
+        if pair.type == "block_mapping_pair" and (
+            len(lines) > 1 or _YAML_BLOCK_START.match(content)
+        ):
             inline, below = "", lines
             if len(lines) > 1 and _YAML_NODE_HEADER.fullmatch(lines[0].strip(" \t")):
                 inline, below = lines[0].strip(" \t"), lines[1:]
 
         colon = next((c for c in pair.children if c.type == ":"), None)
-        if pair.type == "block_mapping_pair" and colon is None and pair.children and pair.children[0].type == "?":
+        if (
+            pair.type == "block_mapping_pair"
+            and colon is None
+            and pair.children
+            and pair.children[0].type == "?"
+        ):
             # An explicit key with no value (`? a`): `? a: 3` would make the
             # mapping {a: 3} the key, so the value gets a `:` line of its
             # own, in the `?`'s column, after the key's last line.
@@ -3457,7 +3994,12 @@ class Applier:
             line_end = src.find(b"\n", pair.end_byte)
             if line_end == -1:
                 line_end = len(src)
-            edits.append((line_end, "".join("\n" + line for line in self._reindent(below, indent))))
+            edits.append(
+                (
+                    line_end,
+                    "".join("\n" + line for line in self._reindent(below, indent)),
+                )
+            )
         if inline:
             if colon is None:
                 edits.append((pair.end_byte, f": {inline}"))
@@ -3465,7 +4007,11 @@ class Applier:
                 # Keep the space after the colon; a comment after the value
                 # needs one before its `#`.
                 pos = colon.end_byte + 1
-                pad = "" if src[pos : pos + 1] in (b"", b" ", b"\t", b"\n", b",", b"}", b"]") else " "
+                pad = (
+                    ""
+                    if src[pos : pos + 1] in (b"", b" ", b"\t", b"\n", b",", b"}", b"]")
+                    else " "
+                )
                 edits.append((pos, inline + pad))
             else:
                 edits.append((colon.end_byte, f" {inline}"))
@@ -3499,7 +4045,6 @@ class Applier:
             return "'" + key.replace("'", "''") + "'"
         text = json.dumps(key, ensure_ascii=False)
         return _YAML_ESCAPE.sub(lambda m: f"\\u{ord(m.group()):04x}", text)
-
 
     def _majority_quote(self, string_types: tuple[str, ...]) -> str:
         """The quote character (' or ") that most of the file's string
@@ -3536,7 +4081,11 @@ class Applier:
                 continue
             h = self.parser.toml_header_names(node)
             # Headers of the parent table and its ancestors do not count.
-            if h is not None and len(h) > len(parent) and (h[: len(full)] == full or full[: len(h)] == h):
+            if (
+                h is not None
+                and len(h) > len(parent)
+                and (h[: len(full)] == full or full[: len(h)] == h)
+            ):
                 return True
         return False
 
@@ -3559,7 +4108,9 @@ class Applier:
                 if inline is None:
                     raise ApplierError(f"TOML table '[{parent_target}]' not found")
                 if inline.type != "inline_table":
-                    raise ApplierError(f"TOML value at '{parent_target}' is not a table")
+                    raise ApplierError(
+                        f"TOML value at '{parent_target}' is not a table"
+                    )
                 pairs = [c for c in inline.named_children if c.type == "pair"]
             else:
                 pairs = [c for c in table.named_children if c.type == "pair"]
@@ -3626,7 +4177,9 @@ class Applier:
                 out.append(part)
             else:
                 # json.dumps escapes everything TOML requires except DEL.
-                out.append(json.dumps(part, ensure_ascii=False).replace("\x7f", "\\u007f"))
+                out.append(
+                    json.dumps(part, ensure_ascii=False).replace("\x7f", "\\u007f")
+                )
         return ".".join(out)
 
     def add_key(self, parent_target: str, key: str, value: str) -> str:
@@ -3778,6 +4331,7 @@ class Applier:
         Handles plain declarations and ones nested inside `export` statements,
         and TS wrappers such as `{ ... } as const` or `satisfies T`.
         Returns the `object` node or None."""
+
         def walk(parent):
             for child in parent.named_children:
                 if child.type in ("lexical_declaration", "variable_declaration"):
@@ -3808,6 +4362,7 @@ class Applier:
                     if result is not None:
                         return result
             return None
+
         return walk(self.parser.tree.root_node)
 
     def _unwrap_js_value(self, node):
@@ -3872,12 +4427,16 @@ class Applier:
         for i in range(1, len(parts)):
             entry = self._find_js_entry(obj_node, parts[i])
             if entry is None:
-                raise ApplierError(f"Key '{parts[i]}' not found in {'.'.join(parts[:i])}")
+                raise ApplierError(
+                    f"Key '{parts[i]}' not found in {'.'.join(parts[:i])}"
+                )
             value = None
             if entry.type == "pair":
                 value = self._unwrap_js_value(entry.child_by_field_name("value"))
             if value is None or value.type != "object":
-                raise ApplierError(f"'{'.'.join(parts[: i + 1])}' is not an object literal")
+                raise ApplierError(
+                    f"'{'.'.join(parts[: i + 1])}' is not an object literal"
+                )
             obj_node = value
         return obj_node
 
@@ -3972,7 +4531,9 @@ class Applier:
         indent on continuation lines so they nest under the item."""
         items = [c for c in seq.named_children if c.type == "block_sequence_item"]
         if not items:
-            raise ApplierError("Cannot append to empty YAML block sequence (unsupported in v1)")
+            raise ApplierError(
+                "Cannot append to empty YAML block sequence (unsupported in v1)"
+            )
         last = items[-1]
         indent = self._get_indent(self.lines[last.start_point[0]])
         insert_line = last.end_point[0] + 1
@@ -3980,7 +4541,9 @@ class Applier:
         new_item_lines = [f"{indent}- {value_lines[0]}"]
         for cont in value_lines[1:]:
             new_item_lines.append(f"{indent}  {cont}")
-        self.lines = self.lines[:insert_line] + new_item_lines + self.lines[insert_line:]
+        self.lines = (
+            self.lines[:insert_line] + new_item_lines + self.lines[insert_line:]
+        )
         return self._save()
 
     def remove_from_array(self, target: str, value_match: str) -> str:
@@ -4119,9 +4682,15 @@ class Applier:
                     struct_node = c
                     break
             if struct_node is None:
-                raise ApplierError(f"'{class_target}' is not a struct; add_field needs a struct_type")
+                raise ApplierError(
+                    f"'{class_target}' is not a struct; add_field needs a struct_type"
+                )
             body = next(
-                (c for c in struct_node.named_children if c.type == "field_declaration_list"),
+                (
+                    c
+                    for c in struct_node.named_children
+                    if c.type == "field_declaration_list"
+                ),
                 None,
             )
         else:
@@ -4138,7 +4707,9 @@ class Applier:
         refused: a function, whose body insert_in_body adds to, and a TS
         enum or type alias (_refuse_ts_non_class).
         """
-        node = self.parser.find_container(class_target) or self.parser.find_node_by_name(class_target)
+        node = self.parser.find_container(
+            class_target
+        ) or self.parser.find_node_by_name(class_target)
         if not node:
             raise ApplierError(f"Target class '{class_target}' not found")
         self._refuse_ts_non_class(class_target, node)
@@ -4160,7 +4731,10 @@ class Applier:
         are targets like classes, but hold no methods or fields (an enum's
         members are its constants).
         """
-        kinds = {"enum_declaration": "an enum", "type_alias_declaration": "a type alias"}
+        kinds = {
+            "enum_declaration": "an enum",
+            "type_alias_declaration": "a type alias",
+        }
         if self.parser.ext in (".ts", ".tsx") and node.type in kinds:
             raise ApplierError(
                 f"'{class_target}' is {kinds[node.type]}, not a class or interface, "
@@ -4177,12 +4751,20 @@ class Applier:
         and interface depths read the typedef as."""
         if node.type == "type_definition":
             spec = node.child_by_field_name("type")
-            kinds = ("class_specifier", "struct_specifier", "union_specifier") + (("enum_specifier",) if enums else ())
-            if spec is not None and spec.type in kinds and spec.child_by_field_name("body") is not None:
+            kinds = ("class_specifier", "struct_specifier", "union_specifier") + (
+                ("enum_specifier",) if enums else ()
+            )
+            if (
+                spec is not None
+                and spec.type in kinds
+                and spec.child_by_field_name("body") is not None
+            ):
                 return spec
         return node
 
-    def _insert_member(self, class_target: str, node, body, content: str, at_end: bool) -> str:
+    def _insert_member(
+        self, class_target: str, node, body, content: str, at_end: bool
+    ) -> str:
         """
         Insert content as a member of the class `node`, whose members `body`
         holds (None for an empty Ruby class): after the last member for
@@ -4220,7 +4802,11 @@ class Applier:
         members = list(body.named_children) if body is not None else []
         # Members start after the `{`; a Java enum's after its constants
         # and the `;` that ends them (`semi`, written when they have none).
-        start, semi, indent_from = (body.start_byte + 1 if body is not None else 0), b"", members
+        start, semi, indent_from = (
+            (body.start_byte + 1 if body is not None else 0),
+            b"",
+            members,
+        )
         if body is not None and body.type == "enum_body" and ext == ".java":
             start, semi, members = self._java_enum_members(body)
             indent_from = members or indent_from
@@ -4229,20 +4815,37 @@ class Applier:
         if "\t" in member_indent:
             lines = self._tab_indent(lines)
         lines = self._reindent(lines, member_indent)
-        method_types = self._interface_func_types() | {"method_signature", "abstract_method_signature"}
+        method_types = self._interface_func_types() | {
+            "method_signature",
+            "abstract_method_signature",
+        }
         # A C++ method goes after the class's last method when an access
         # label follows it, in its section (_section_method), spaced from it
         # as from the last member.
         anchor = self._section_method(members) if at_end else None
         above = members if anchor is None else members[: members.index(anchor) + 1]
-        gap_before = self._method_gap(body, above, method_types) if at_end and members else 0
+        gap_before = (
+            self._method_gap(body, above, method_types) if at_end and members else 0
+        )
         # A one-line field after stacked one-line fields is stacked too.
         code = [m for m in above if not self._is_aside(m)]
-        if at_end and code and not self._is_block(lines) and not self._is_block(code[-1]):
+        if (
+            at_end
+            and code
+            and not self._is_block(lines)
+            and not self._is_block(code[-1])
+        ):
             comment_range = self._find_leading_comment_range(code[-1].start_point[0])
-            far = self._sibling_above(code[-1], comment_range[0] if comment_range is not None else code[-1].start_point[0])
+            far = self._sibling_above(
+                code[-1],
+                comment_range[0]
+                if comment_range is not None
+                else code[-1].start_point[0],
+            )
             if far is not None and far[0] is not None and not self._is_block(far[0]):
-                gap_before = self._sibling_gaps(body, (code[-1], code[-1]), lines, None, far)[0]
+                gap_before = self._sibling_gaps(
+                    body, (code[-1], code[-1]), lines, None, far
+                )[0]
         compact = ApplierError(
             f"The body of '{class_target}' shares a line with its header or its "
             "end, so there is no line of its own to add a member on. Rewrite the "
@@ -4260,24 +4863,34 @@ class Applier:
                     insert_line = members[0].end_point[0] + 1
                     rest = members[1:]
                 else:
-                    insert_line = members[0].start_point[0] if members else body.start_point[0]
+                    insert_line = (
+                        members[0].start_point[0] if members else body.start_point[0]
+                    )
             else:
                 end = node.children[-1]
                 if end.type != "end" or not self._starts_line(end.start_byte):
                     raise compact
                 if not members:
                     insert_line = end.start_point[0]
-                elif not self._starts_line(members[0].start_byte) or body.end_point[0] >= end.start_point[0]:
+                elif (
+                    not self._starts_line(members[0].start_byte)
+                    or body.end_point[0] >= end.start_point[0]
+                ):
                     raise compact
                 else:
-                    insert_line = body.end_point[0] + 1 if at_end else members[0].start_point[0]
+                    insert_line = (
+                        body.end_point[0] + 1 if at_end else members[0].start_point[0]
+                    )
             gap_after = 0
             if not at_end:
                 following = next((m for m in rest if not self._is_aside(m)), None)
                 if (
                     following is not None
                     and following.type in method_types
-                    and all(line.strip() for line in self.lines[insert_line : rest[0].start_point[0]])
+                    and all(
+                        line.strip()
+                        for line in self.lines[insert_line : rest[0].start_point[0]]
+                    )
                 ):
                     gap_after = 1
             new_lines = [""] * gap_before + lines + [""] * gap_after
@@ -4287,17 +4900,29 @@ class Applier:
         src = self.parser.source_bytes
         open_b, close_b = body.start_byte, body.end_byte - 1
         if src[open_b : open_b + 1] != b"{" or src[close_b : close_b + 1] != b"}":
-            raise ApplierError(f"Could not find the braces of the body of '{class_target}'")
+            raise ApplierError(
+                f"Could not find the braces of the body of '{class_target}'"
+            )
         class_indent = self._get_indent(self.lines[node.start_point[0]]).encode("utf-8")
         indent = member_indent.encode("utf-8")
         text = "\n".join(lines).encode("utf-8")
         following = next((m for m in members if not self._is_aside(m)), None)
-        gap = b"\n" if not at_end and following is not None and self._is_method(following, method_types) else b""
+        gap = (
+            b"\n"
+            if not at_end
+            and following is not None
+            and self._is_method(following, method_types)
+            else b""
+        )
         constants = src[open_b + 1 : start].strip()
         label = next((m for m in members if "comment" not in m.type), None)
         if not at_end and label is not None and label.type == "access_specifier":
-            new = self._insert_under_label(body, members, label, text, method_types, class_indent, indent)
-        elif (body.start_point[0] == body.end_point[0] and (members or constants)) or (semi and not constants):
+            new = self._insert_under_label(
+                body, members, label, text, method_types, class_indent, indent
+            )
+        elif (body.start_point[0] == body.end_point[0] and (members or constants)) or (
+            semi and not constants
+        ):
             # A body on one line (or an enum with no constants) is rebuilt
             # over several lines: the enum constants (or a lone `;`), the
             # existing members and the new one each on their own.
@@ -4308,13 +4933,24 @@ class Applier:
             elif anchor is not None:
                 # The code after that method goes on a line of its own below
                 # the new one.
-                parts += [indent + src[start : anchor.end_byte].strip()] + [b""] * gap_before + [text]
+                parts += (
+                    [indent + src[start : anchor.end_byte].strip()]
+                    + [b""] * gap_before
+                    + [text]
+                )
                 parts.append(indent + src[anchor.end_byte : close_b].strip())
             elif at_end:
                 parts += [indent + existing] + [b""] * gap_before + [text]
             else:
                 parts += [text] + [b""] * len(gap) + [indent + existing]
-            new = src[: open_b + 1] + b"\n" + b"\n".join(parts) + b"\n" + class_indent + src[close_b:]
+            new = (
+                src[: open_b + 1]
+                + b"\n"
+                + b"\n".join(parts)
+                + b"\n"
+                + class_indent
+                + src[close_b:]
+            )
         elif not members and constants:
             # A Java enum with only its constants: the member goes on a line
             # of its own after them, one blank line between.
@@ -4322,31 +4958,63 @@ class Applier:
             nl = src.find(b"\n", last)
             if 0 <= nl < close_b:
                 pos = nl + 1
-                new = src[:start] + semi + src[start:pos] + b"\n" + text + b"\n" + src[pos:]
+                new = (
+                    src[:start]
+                    + semi
+                    + src[start:pos]
+                    + b"\n"
+                    + text
+                    + b"\n"
+                    + src[pos:]
+                )
             else:
                 new = (
-                    src[:start] + semi + src[start:close_b].rstrip(b" \t") + b"\n\n"
-                    + text + b"\n" + class_indent + src[close_b:]
+                    src[:start]
+                    + semi
+                    + src[start:close_b].rstrip(b" \t")
+                    + b"\n\n"
+                    + text
+                    + b"\n"
+                    + class_indent
+                    + src[close_b:]
                 )
         elif not members:
             # Only whitespace between the braces: the member goes on lines
             # of its own, and the `}` keeps its line (or gets one).
             close_start = src.rfind(b"\n", 0, close_b) + 1
-            close_indent = src[close_start:close_b] if self._starts_line(close_b) else class_indent
-            new = src[: open_b + 1] + b"\n" + text + b"\n" + close_indent + src[close_b:]
+            close_indent = (
+                src[close_start:close_b] if self._starts_line(close_b) else class_indent
+            )
+            new = (
+                src[: open_b + 1] + b"\n" + text + b"\n" + close_indent + src[close_b:]
+            )
         elif at_end:
             spacing = b"\n" * gap_before
-            separator, after = self._line_sharing(anchor, anchor)[1:] if anchor is not None else (None, False)
+            separator, after = (
+                self._line_sharing(anchor, anchor)[1:]
+                if anchor is not None
+                else (None, False)
+            )
             if anchor is not None and after:
                 # Code follows the method on its line (`private:`): it moves
                 # to a line of its own below the new method, an access label
                 # indented like the class's others (_label_indent).
-                end = self._code_end(anchor) if separator is None else separator.end_byte
+                end = (
+                    self._code_end(anchor) if separator is None else separator.end_byte
+                )
                 following = next((m for m in members if m.start_byte >= end), None)
                 lead = indent
                 if following is not None and following.type == "access_specifier":
                     lead = self._label_indent(members, following, class_indent)
-                new = src[:end] + b"\n" + spacing + text + b"\n" + lead + src[end:].lstrip(b" \t")
+                new = (
+                    src[:end]
+                    + b"\n"
+                    + spacing
+                    + text
+                    + b"\n"
+                    + lead
+                    + src[end:].lstrip(b" \t")
+                )
             elif anchor is not None:
                 # After the method's lines (_rows_below: a comment after it
                 # there, and those indented deeper below it).
@@ -4359,18 +5027,34 @@ class Applier:
                 pos = src.find(b"\n", members[-1].end_byte) + 1
                 new = src[:pos] + spacing + text + b"\n" + src[pos:]
             else:
-                new = src[:close_b].rstrip(b" \t") + b"\n" + spacing + text + b"\n" + class_indent + src[close_b:]
+                new = (
+                    src[:close_b].rstrip(b" \t")
+                    + b"\n"
+                    + spacing
+                    + text
+                    + b"\n"
+                    + class_indent
+                    + src[close_b:]
+                )
         else:
             # Comments right after the `{` (or an enum's `;`) on its line.
             n, row = 0, src.count(b"\n", 0, start)
-            while n < len(members) and "comment" in members[n].type and members[n].start_point[0] == row:
+            while (
+                n < len(members)
+                and "comment" in members[n].type
+                and members[n].start_point[0] == row
+            ):
                 row = members[n].end_point[0]
                 n += 1
             nl = src.find(b"\n", members[n - 1].end_byte) if n else -1
             if self._starts_line(members[0].start_byte):
                 pos = src.rfind(b"\n", 0, members[0].start_byte) + 1
                 new = src[:pos] + text + b"\n" + gap + src[pos:]
-            elif n and (n == len(members) or members[n].start_point[0] > row) and 0 <= nl < close_b:
+            elif (
+                n
+                and (n == len(members) or members[n].start_point[0] > row)
+                and 0 <= nl < close_b
+            ):
                 # Only comments follow the `{` on its line: they stay there
                 # (a NOSONAR or NOLINT there applies to that line), and the
                 # member goes on the next line, above any blank lines.
@@ -4383,13 +5067,28 @@ class Applier:
                 # line: it moves to a line of its own below the new one, and
                 # a blank line separates enum constants from the new member.
                 new = (
-                    src[:start] + b"\n" + (b"\n" if constants else b"") + text + b"\n" + gap
-                    + indent + src[start:].lstrip(b" \t")
+                    src[:start]
+                    + b"\n"
+                    + (b"\n" if constants else b"")
+                    + text
+                    + b"\n"
+                    + gap
+                    + indent
+                    + src[start:].lstrip(b" \t")
                 )
         self._write_bytes(new)
         return "Update successful"
 
-    def _insert_under_label(self, body, members, label, text: bytes, method_types, class_indent: bytes, indent: bytes) -> bytes:
+    def _insert_under_label(
+        self,
+        body,
+        members,
+        label,
+        text: bytes,
+        method_types,
+        class_indent: bytes,
+        indent: bytes,
+    ) -> bytes:
         """
         add_field's new source for the C++ class body `body` whose first
         member is an access label (`public:`), `label`: the field, `text`
@@ -4404,28 +5103,62 @@ class Applier:
         src = self.parser.source_bytes
         close_b = body.end_byte - 1
         colon = label.next_sibling
-        end = colon.end_byte if colon is not None and colon.type == ":" else label.end_byte
+        end = (
+            colon.end_byte
+            if colon is not None and colon.type == ":"
+            else label.end_byte
+        )
         rest = [m for m in members if m.start_byte >= end]
         following = next((m for m in rest if not self._is_aside(m)), None)
-        gap = b"\n" if following is not None and self._is_method(following, method_types) else b""
+        gap = (
+            b"\n"
+            if following is not None and self._is_method(following, method_types)
+            else b""
+        )
         if body.start_point[0] == body.end_point[0]:
             existing = src[end:close_b].strip()
             parts = [class_indent + src[label.start_byte : end], text]
             if existing:
                 parts += [b""] * len(gap) + [indent + existing]
-            return src[: body.start_byte + 1] + b"\n" + b"\n".join(parts) + b"\n" + class_indent + src[close_b:]
+            return (
+                src[: body.start_byte + 1]
+                + b"\n"
+                + b"\n".join(parts)
+                + b"\n"
+                + class_indent
+                + src[close_b:]
+            )
         n, row = 0, label.start_point[0]
-        while n < len(rest) and "comment" in rest[n].type and rest[n].start_point[0] == row:
+        while (
+            n < len(rest)
+            and "comment" in rest[n].type
+            and rest[n].start_point[0] == row
+        ):
             row = rest[n].end_point[0]
             n += 1
         after = rest[n - 1].end_byte if n else end
         nl = src.find(b"\n", after)
         if n < len(rest) and rest[n].start_point[0] == row:
             # A member follows the label on its line.
-            return src[:after] + b"\n" + text + b"\n" + gap + indent + src[after:].lstrip(b" \t")
+            return (
+                src[:after]
+                + b"\n"
+                + text
+                + b"\n"
+                + gap
+                + indent
+                + src[after:].lstrip(b" \t")
+            )
         if not 0 <= nl < close_b:
             # The `}` follows the label on its line.
-            return src[:after] + b"\n" + text + b"\n" + class_indent + src[after:].lstrip(b" \t")
+            return (
+                src[:after]
+                + b"\n"
+                + text
+                + b"\n"
+                + class_indent
+                + src[after:].lstrip(b" \t")
+            )
         pos = nl + 1
         if n < len(rest) and b"\n" in src[pos : rest[n].start_byte]:
             gap = b""
@@ -4439,7 +5172,9 @@ class Applier:
         constant (and its trailing comma), with semi b";" for the `;` Java
         needs there before any other member, and no members.
         """
-        decls = next((c for c in body.named_children if c.type == "enum_body_declarations"), None)
+        decls = next(
+            (c for c in body.named_children if c.type == "enum_body_declarations"), None
+        )
         if decls is not None:
             return decls.children[0].end_byte, b"", list(decls.named_children)
         constants = [c for c in body.children if c.type in ("enum_constant", ",")]
@@ -4468,18 +5203,28 @@ class Applier:
         for i, line in enumerate(lines):
             rest = line[len(base) :] if line.strip() and line.startswith(base) else ""
             extra.append(rest[: len(rest) - len(rest.lstrip(" \t"))])
-        aligned = {i: row for i, row in self._aligned_rows(lines).items() if i not in literal}
+        aligned = {
+            i: row for i, row in self._aligned_rows(lines).items() if i not in literal
+        }
         # How much of a line's indentation may become tabs: all of a code
         # line's, as much of a moving literal's lines as its first line has,
         # and of an aligned line as much as the line it aligns with has.
-        limit = {i: len(ws) for i, ws in enumerate(extra) if i not in literal and i not in aligned}
+        limit = {
+            i: len(ws)
+            for i, ws in enumerate(extra)
+            if i not in literal and i not in aligned
+        }
         for rows, shifts in literals:
             for i in rows:
                 if shifts and rows.start - 1 in limit:
                     limit[i] = min(len(extra[i]), limit[rows.start - 1])
         for i in sorted(aligned):
             limit[i] = min(len(extra[i]), limit.get(aligned[i], 0))
-        widths = [len(ws) for i, ws in enumerate(extra) if ws and i not in literal and i not in aligned]
+        widths = [
+            len(ws)
+            for i, ws in enumerate(extra)
+            if ws and i not in literal and i not in aligned
+        ]
         if not widths or any("\t" in extra[i] for i in limit):
             return lines
         step = min(widths)
@@ -4507,7 +5252,9 @@ class Applier:
             return {}
         if ext == ".py":
             old = self._get_indent(lines[0])
-            lines = [line[len(old) :] if line.startswith(old) else line for line in lines]
+            lines = [
+                line[len(old) :] if line.startswith(old) else line for line in lines
+            ]
         root = self.parser.parse("\n".join(lines).encode("utf-8")).root_node
         # One walk down the tree (a node's parent is slow to get): the
         # comments over several lines, and the brackets as (the byte after
@@ -4530,7 +5277,9 @@ class Applier:
                     and after.start_point[0] == bracket.start_point[0]
                     and "comment" not in after.type
                 )
-                brackets.append((bracket.end_byte, node.end_byte, bracket.start_point[0], aligns))
+                brackets.append(
+                    (bracket.end_byte, node.end_byte, bracket.start_point[0], aligns)
+                )
             stack.extend(reversed(children))
         brackets.sort()
         # The brackets around the start of each line, innermost last.
@@ -4548,7 +5297,13 @@ class Applier:
                 k += 1
             while around and around[-1][1] <= at:
                 around.pop()
-            if row and row not in aligned and around and around[-1][2] < row and around[-1][3]:
+            if (
+                row
+                and row not in aligned
+                and around
+                and around[-1][2] < row
+                and around[-1][3]
+            ):
                 aligned[row] = around[-1][2]
         return aligned
 
@@ -4569,14 +5324,22 @@ class Applier:
         if indent:
             return "\t" in indent
         lines = [self.lines[row] for row in (rows or ()) if row < len(self.lines)]
-        aside = {i for found, _ in self._literal_rows(lines) for i in found} | set(self._aligned_rows(lines))
-        indents = [self._get_indent(line) for i, line in enumerate(lines) if i not in aside and line.strip(" \t")]
+        aside = {i for found, _ in self._literal_rows(lines) for i in found} | set(
+            self._aligned_rows(lines)
+        )
+        indents = [
+            self._get_indent(line)
+            for i, line in enumerate(lines)
+            if i not in aside and line.strip(" \t")
+        ]
         indents = [ws for ws in indents if ws]
         if indents:
             return sum(ws.startswith("\t") for ws in indents) * 2 > len(indents)
         return self.parser.ext == ".go" or self._indent_unit(" ") == "\t"
 
-    def _tabbed(self, lines: list[str], indent: str, rows: range | None = None, extra=None) -> list[str]:
+    def _tabbed(
+        self, lines: list[str], indent: str, rows: range | None = None, extra=None
+    ) -> list[str]:
         """The lines of caller content that goes in at `indent` (beside or
         in place of the file's lines `rows`), in tabs when the file indents
         with them there (_tabs_at, _tab_indent; `extra` the lines that go
@@ -4608,14 +5371,20 @@ class Applier:
         indentation plus one indent unit of the file, or of the language when
         no line in the file is indented.
         """
-        indent = self._own_line_indent([m for m in members if not self._is_aside(m)], None)
+        indent = self._own_line_indent(
+            [m for m in members if not self._is_aside(m)], None
+        )
         if indent is None:
             indent = self._own_line_indent(
                 [m for m in members if m.type != "access_specifier"], None
             )
         if indent is None:
-            default = {".py": "    ", ".java": "    ", ".go": "\t"}.get(self.parser.ext, "  ")
-            indent = self._get_indent(self.lines[node.start_point[0]]) + self._indent_unit(default)
+            default = {".py": "    ", ".java": "    ", ".go": "\t"}.get(
+                self.parser.ext, "  "
+            )
+            indent = self._get_indent(
+                self.lines[node.start_point[0]]
+            ) + self._indent_unit(default)
         return indent
 
     def _method_gap(self, body, members, method_types) -> int:
@@ -4638,7 +5407,9 @@ class Applier:
             if not self._is_method(cur, method_types):
                 continue
             start = self._symbol_span(cur)[0].start_point[0]
-            if any(not line.strip() for line in self.lines[prev.end_point[0] + 1 : start]):
+            if any(
+                not line.strip() for line in self.lines[prev.end_point[0] + 1 : start]
+            ):
                 return 1
             stacked = True
         if stacked:
@@ -4673,7 +5444,10 @@ class Applier:
                 entity.type == "function_definition"
                 or (
                     entity.type in ("field_declaration", "declaration")
-                    and any(self.parser.c_declares_function(name) for name in self.parser.declared_names(entity))
+                    and any(
+                        self.parser.c_declares_function(name)
+                        for name in self.parser.declared_names(entity)
+                    )
                 )
             )
 
@@ -4681,7 +5455,9 @@ class Applier:
             # The members in a preprocessor block's branches, nested ones too.
             found = []
             for child in block.named_children:
-                found += inner(child) if child.type in _PREPROC_CONDITIONALS else [child]
+                found += (
+                    inner(child) if child.type in _PREPROC_CONDITIONALS else [child]
+                )
             return found
 
         labelled = False
@@ -4705,8 +5481,14 @@ class Applier:
         moves it to a line of its own: that of the class's first other label
         that starts its line, else the class's own, `class_indent`."""
         for member in members:
-            if member.type == "access_specifier" and member.start_byte != label.start_byte and self._starts_line(member.start_byte):
-                return self._get_indent(self.lines[member.start_point[0]]).encode("utf-8")
+            if (
+                member.type == "access_specifier"
+                and member.start_byte != label.start_byte
+                and self._starts_line(member.start_byte)
+            ):
+                return self._get_indent(self.lines[member.start_point[0]]).encode(
+                    "utf-8"
+                )
         return class_indent
 
     def replace_signature(self, target: str, new_signature: str) -> str:
@@ -4817,7 +5599,10 @@ class Applier:
         # the span back over them; Java annotations (in `modifiers`) and JS
         # decorators are inside it, so keeping them narrows the span.
         replace_from, kept = func_node.start_byte, ""
-        if func_node is not node and node.type in ("lexical_declaration", "variable_declaration"):
+        if func_node is not node and node.type in (
+            "lexical_declaration",
+            "variable_declaration",
+        ):
             # A JS/TS function bound to a name: `const f = (x) =>`, as
             # read_symbol(depth="signature") gives it, replaces the
             # declaration's head too; `(x) =>` only the function's own.
@@ -4845,13 +5630,20 @@ class Applier:
         head = self._signature_head(node, func_node)
         if (
             head is not func_node
-            and head.type not in ("lexical_declaration", "variable_declaration", "template_declaration")
+            and head.type
+            not in (
+                "lexical_declaration",
+                "variable_declaration",
+                "template_declaration",
+            )
             and self._brings_head(head, func_node, new_signature)
         ):
             replace_from, kept = head.start_byte, ""
         # So does a Ruby method's Sorbet signature, as decorators do.
         sig = self._sorbet_signature(func_node) if self.parser.ext == ".rb" else None
-        if sig is not None and re.match(r"sig\b\s*(?:[({]|do\b)", new_signature.lstrip()):
+        if sig is not None and re.match(
+            r"sig\b\s*(?:[({]|do\b)", new_signature.lstrip()
+        ):
             replace_from, kept = sig.start_byte, ""
 
         source_bytes = self.parser.source_bytes
@@ -4882,9 +5674,12 @@ class Applier:
                     "constructor_declaration",
                     "compact_constructor_declaration",
                 ):
-                    mods = next((c for c in node.children if c.type == "modifiers"), None)
+                    mods = next(
+                        (c for c in node.children if c.type == "modifiers"), None
+                    )
                     return mods is not None and any(
-                        c.type in ("marker_annotation", "annotation") for c in mods.children
+                        c.type in ("marker_annotation", "annotation")
+                        for c in mods.children
                     )
             elif node.type == "decorator":
                 # JS puts a method's decorators inside method_definition,
@@ -4988,7 +5783,9 @@ class Applier:
             return "(no top-level symbols found)"
         return "\n".join(lines_out)
 
-    def _list_scope(self, scopes: list, prefix: str, depth: int, out: list[str]) -> None:
+    def _list_scope(
+        self, scopes: list, prefix: str, depth: int, out: list[str]
+    ) -> None:
         """
         Append to `out` the list_symbols entries for the symbols that the
         `scopes` of one container declare, as (scope, in_class) pairs: the
@@ -5018,9 +5815,14 @@ class Applier:
         its blocks (TreeSitterParser.merged_containers).
         """
         entries = [
-            e for scope, in_class in scopes for child in self._scope_members(scope) for e in self._list_entries(child, in_class)
+            e
+            for scope, in_class in scopes
+            for child in self._scope_members(scope)
+            for e in self._list_entries(child, in_class)
         ]
-        merged = {name for kind, name, _node, _rank, _body in entries if kind == "namespace"}
+        merged = {
+            name for kind, name, _node, _rank, _body in entries if kind == "namespace"
+        }
         best: dict[str, int] = {}
         bodies: dict[str, list] = {}
         for kind, name, _node, rank, body in entries:
@@ -5028,23 +5830,46 @@ class Applier:
             if body is not None:
                 bodies.setdefault(name, []).append((body, kind != "namespace"))
         targeted = self.parser.ext in C_EXTS + CPP_EXTS + _JS_EXTS + (".java",)
-        shown = self._listed_names(entries, [scope for scope, _ in scopes]) if targeted else None
+        shown = (
+            self._listed_names(entries, [scope for scope, _ in scopes])
+            if targeted
+            else None
+        )
         listed = set()
         for i, (kind, name, node, rank, body) in enumerate(entries):
             if shown is not None:
                 if shown[i] is None:
-                    if body is not None and name not in merged and not any(
-                        j != i and e[1] == name and e[4] is not None for j, e in enumerate(entries)
+                    if (
+                        body is not None
+                        and name not in merged
+                        and not any(
+                            j != i and e[1] == name and e[4] is not None
+                            for j, e in enumerate(entries)
+                        )
                     ):
                         # The one container of a name that something else
                         # takes (a Java field and a class of its name): its
                         # members are found through it (`A.B.m`).
-                        self._list_scope([(body, kind != "namespace")], f"{prefix}{name}.", depth, out)
+                        self._list_scope(
+                            [(body, kind != "namespace")],
+                            f"{prefix}{name}.",
+                            depth,
+                            out,
+                        )
                     continue
                 keyword, label = shown[i]
-                label = f"{keyword} {prefix}{label}" if keyword is not None else f"{prefix}{label}"
+                label = (
+                    f"{keyword} {prefix}{label}"
+                    if keyword is not None
+                    else f"{prefix}{label}"
+                )
             elif rank > best[name] or (
-                name in listed and (rank == 2 or name in merged or kind in ("variable", "field", "constant"))
+                name in listed
+                and (
+                    rank == 2
+                    or name in merged
+                    or kind in ("variable", "field", "constant")
+                )
             ):
                 continue
             else:
@@ -5080,8 +5905,12 @@ class Applier:
         parser = self.parser
         class_types, func_types, var_types = parser.target_types()
         types = class_types + func_types + var_types
-        declared_in = set(scopes) | {parser._scope(node) for _kind, _name, node, _rank, _body in entries}
-        found = parser.scope_declarations(sorted(declared_in, key=lambda s: s.start_byte), types)
+        declared_in = set(scopes) | {
+            parser._scope(node) for _kind, _name, node, _rank, _body in entries
+        }
+        found = parser.scope_declarations(
+            sorted(declared_in, key=lambda s: s.start_byte), types
+        )
         shown, taken = [], set()
         for _kind, name, node, _rank, _body in entries:
             own = next((c for c in found.get(name, []) if c.node == node), None)
@@ -5102,7 +5931,9 @@ class Applier:
 
         def finds(keyword, params, qualifiers):
             try:
-                return parser.select(found, Target("", keyword, [""], own.names, params, qualifiers))
+                return parser.select(
+                    found, Target("", keyword, [""], own.names, params, qualifiers)
+                )
             except ApplierError:
                 return None
 
@@ -5113,7 +5944,9 @@ class Applier:
         if own.keyword is not None and finds(own.keyword, None, None) == own.node:
             return own.keyword, name
         typed = parser.ext in C_EXTS + CPP_EXTS + (".java",)
-        if not (own.function and typed) or any(c.node == alone and c.function for c in found):
+        if not (own.function and typed) or any(
+            c.node == alone and c.function for c in found
+        ):
             return None
         label = f"{name}({', '.join(own.params)})"
         if finds(None, own.key, None) == own.node:
@@ -5130,7 +5963,8 @@ class Applier:
         methods of a Ruby `class << self` in their place."""
         for i, child in enumerate(scope.children):
             if not child.is_named or (
-                scope.type in _PREPROC_CONDITIONALS and scope.field_name_for_child(i) in ("name", "condition")
+                scope.type in _PREPROC_CONDITIONALS
+                and scope.field_name_for_child(i) in ("name", "condition")
             ):
                 continue
             if child.type in _PREPROC_CONDITIONALS:
@@ -5142,9 +5976,12 @@ class Applier:
                 elif body is not None:
                     yield body
             elif (
-                child.type == "namespace_definition" and child.child_by_field_name("name") is None
+                child.type == "namespace_definition"
+                and child.child_by_field_name("name") is None
             ) or child.type in ("enum_body_declarations", "singleton_class"):
-                yield from self._scope_members(child.child_by_field_name("body") or child)
+                yield from self._scope_members(
+                    child.child_by_field_name("body") or child
+                )
             else:
                 yield child
 
@@ -5171,14 +6008,27 @@ class Applier:
                 if value is None:
                     return []
                 if value.type == "class":
-                    return [("class", "default", value, 0, value.child_by_field_name("body"))]
+                    return [
+                        (
+                            "class",
+                            "default",
+                            value,
+                            0,
+                            value.child_by_field_name("body"),
+                        )
+                    ]
                 return [(function, "default", value, 0, None)]
             node = declaration
-        if ext in _JS_EXTS and node.type in ("ambient_declaration", "expression_statement"):
+        if ext in _JS_EXTS and node.type in (
+            "ambient_declaration",
+            "expression_statement",
+        ):
             # `declare ...`, and a TS `namespace N {}`, which the grammar
             # makes an expression statement.
             inner = node.named_children[0] if len(node.named_children) == 1 else None
-            if inner is None or (node.type == "expression_statement" and inner.type != "internal_module"):
+            if inner is None or (
+                node.type == "expression_statement" and inner.type != "internal_module"
+            ):
                 return []
             return self._list_entries(inner, in_class)
         if node.type == "decorated_definition":
@@ -5190,7 +6040,19 @@ class Applier:
             else:
                 # An @overload stub ranks below its implementation.
                 name = definition.child_by_field_name("name")
-                return [(function, parser.node_text(name), node, parser.definition_rank(node, name), None)] if name is not None else []
+                return (
+                    [
+                        (
+                            function,
+                            parser.node_text(name),
+                            node,
+                            parser.definition_rank(node, name),
+                            None,
+                        )
+                    ]
+                    if name is not None
+                    else []
+                )
         if node.type == "template_declaration":
             node = self._template_entity(node) or node
         if ext == ".rb" and node.type == "call":
@@ -5215,7 +6077,10 @@ class Applier:
             "record_declaration": "record",
         }.get(node.type)
         if kind is not None:
-            if name is None or (name_node.type not in ("identifier", "constant", "type_identifier", "scope_resolution")):
+            if name is None or (
+                name_node.type
+                not in ("identifier", "constant", "type_identifier", "scope_resolution")
+            ):
                 return []
             # TS interfaces and enums list no members.
             listed = ext not in _JS_EXTS or kind in ("class", "namespace")
@@ -5237,31 +6102,78 @@ class Applier:
             return [(function, name, node, 2, None)] if name is not None else []
         if node.type == "type_alias_declaration":
             return [("type", name, node, 0, None)]
-        if node.type in ("field_declaration", "constant_declaration") and ext == ".java":
-            return [("field", parser.node_text(n), node, parser.definition_rank(node, n), None) for n in parser.declared_names(node)]
-        if node.type in ("lexical_declaration", "variable_declaration") and ext in _JS_EXTS:
+        if (
+            node.type in ("field_declaration", "constant_declaration")
+            and ext == ".java"
+        ):
+            return [
+                (
+                    "field",
+                    parser.node_text(n),
+                    node,
+                    parser.definition_rank(node, n),
+                    None,
+                )
+                for n in parser.declared_names(node)
+            ]
+        if (
+            node.type in ("lexical_declaration", "variable_declaration")
+            and ext in _JS_EXTS
+        ):
             # Each name of a `const`/`let`/`var`: a function when the name's
             # declarator binds one (`const f = () => {}`).
             data = "constant" if node.children[0].type == "const" else "variable"
             entries = []
-            for declarator in (c for c in node.named_children if c.type == "variable_declarator"):
-                name_node, value = declarator.child_by_field_name("name"), declarator.child_by_field_name("value")
+            for declarator in (
+                c for c in node.named_children if c.type == "variable_declarator"
+            ):
+                name_node, value = (
+                    declarator.child_by_field_name("name"),
+                    declarator.child_by_field_name("value"),
+                )
                 if name_node is not None and name_node.type == "identifier":
                     bound = value is not None and value.type in JS_FUNCTION_VALUES
-                    entries.append((function if bound else data, parser.node_text(name_node), node, 0, None))
+                    entries.append(
+                        (
+                            function if bound else data,
+                            parser.node_text(name_node),
+                            node,
+                            0,
+                            None,
+                        )
+                    )
             return entries
         if node.type in ("public_field_definition", "field_definition"):
             # A JS/TS class field; one named by a string or computed key
             # (`'a-b' = 1`, `[k] = 1`) is left out.
-            names = [n for n in parser.declared_names(node) if n.type in ("property_identifier", "private_property_identifier")]
+            names = [
+                n
+                for n in parser.declared_names(node)
+                if n.type in ("property_identifier", "private_property_identifier")
+            ]
             return [("field", parser.node_text(n), node, 0, None) for n in names]
         if node.type == "expression_statement" and ext == ".py":
             # An assignment to a name (`X = 1`, `x: int`), not a pattern.
             names = [n for n in parser.declared_names(node) if n.type == "identifier"]
-            return [("field" if in_class else "variable", parser.node_text(n), node, 0, None) for n in names]
+            return [
+                (
+                    "field" if in_class else "variable",
+                    parser.node_text(n),
+                    node,
+                    0,
+                    None,
+                )
+                for n in names
+            ]
         if node.type == "assignment" and ext == ".rb":
             return [
-                ("constant" if n.type == "constant" else "variable", parser.node_text(n), node, 0, None)
+                (
+                    "constant" if n.type == "constant" else "variable",
+                    parser.node_text(n),
+                    node,
+                    0,
+                    None,
+                )
                 for n in parser.declared_names(node)
             ]
         return []
@@ -5274,10 +6186,19 @@ class Applier:
         struct {...} P;` is P's body), a `using` alias or a macro."""
         parser = self.parser
         function = "method" if in_class else "function"
-        kinds = {"class_specifier": "class", "struct_specifier": "struct", "union_specifier": "union", "enum_specifier": "enum"}
+        kinds = {
+            "class_specifier": "class",
+            "struct_specifier": "struct",
+            "union_specifier": "union",
+            "enum_specifier": "enum",
+        }
         if node.type == "function_definition":
             names = parser.c_declared_names(node)
-            return [(function, parser.symbol_name(names[0]), node, 0, None)] if names else []
+            return (
+                [(function, parser.symbol_name(names[0]), node, 0, None)]
+                if names
+                else []
+            )
         if node.type in kinds or node.type == "namespace_definition":
             names = parser.c_declared_names(node)
             if not names:
@@ -5305,23 +6226,44 @@ class Applier:
                 if text == tag:
                     continue
                 inner = None
-                if tag is None and type_node is not None and type_node.type in kinds and not any(e[0] == "type" for e in entries):
+                if (
+                    tag is None
+                    and type_node is not None
+                    and type_node.type in kinds
+                    and not any(e[0] == "type" for e in entries)
+                ):
                     # The anonymous struct of `typedef struct {...} P;`.
                     body = type_node.child_by_field_name("body")
-                    inner = body if body is not None and type_node.type != "enum_specifier" else None
+                    inner = (
+                        body
+                        if body is not None and type_node.type != "enum_specifier"
+                        else None
+                    )
                 entries.append(("type", text, node, 1, inner))
             elif parser.c_declares_function(name):
                 entries.append((function, text, node, 2, None))
             else:
-                kind = "field" if node.type == "field_declaration" else "constant" if self._c_constant(node, name) else "variable"
-                entries.append((kind, text, node, parser.definition_rank(node, name), None))
+                kind = (
+                    "field"
+                    if node.type == "field_declaration"
+                    else "constant"
+                    if self._c_constant(node, name)
+                    else "variable"
+                )
+                entries.append(
+                    (kind, text, node, parser.definition_rank(node, name), None)
+                )
         return entries
 
     def _c_constant(self, declaration, name) -> bool:
         """Whether the C/C++ declaration of `name` declares a constant: it is
         `constexpr`, or `const` and no pointer (`const char *p` points at
         constants, but is a variable)."""
-        qualifiers = {self.parser.node_text(c) for c in declaration.children if c.type == "type_qualifier"}
+        qualifiers = {
+            self.parser.node_text(c)
+            for c in declaration.children
+            if c.type == "type_qualifier"
+        }
         if "constexpr" in qualifiers:
             return True
         if "const" not in qualifiers:
@@ -5376,7 +6318,9 @@ class Applier:
                 return text.strip().rstrip(";").rstrip()
             raise self._depth_refusal(target, func_node, "signature")
 
-        signature = src[head.start_byte : self._signature_end(func_node, body)].decode("utf-8")
+        signature = src[head.start_byte : self._signature_end(func_node, body)].decode(
+            "utf-8"
+        )
         return signature.strip()
 
     def _signature_head(self, node, func_node):
@@ -5397,7 +6341,11 @@ class Applier:
         func() {}, func() {}`).
         """
         values = func_node.parent if func_node.type == "func_literal" else None
-        if values is not None and values.type == "expression_list" and len(values.named_children) > 1:
+        if (
+            values is not None
+            and values.type == "expression_list"
+            and len(values.named_children) > 1
+        ):
             # One of the values of a Go `var p, q = func() {...}, func()
             # {...}`: the others are no part of it.
             return func_node
@@ -5428,7 +6376,9 @@ class Applier:
         follows other code (`protected def m`), and else the first word of
         that code (`declare`, `extern`, `typedef`, `type`, `template`).
         """
-        prefix = self.parser.source_bytes[head.start_byte : func_node.start_byte].decode("utf-8")
+        prefix = self.parser.source_bytes[
+            head.start_byte : func_node.start_byte
+        ].decode("utf-8")
         signature = signature.lstrip()
         if head.type in ("pair", "keyed_element"):
             key = r"""(?:[\w$]+|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\[[^\]]*\])"""
@@ -5436,13 +6386,19 @@ class Applier:
         if self.parser.ext == ".rb":
             return re.match(r"def\b", signature) is None
         word = re.match(r"[\w$]+", prefix.lstrip())
-        return word is not None and re.match(re.escape(word.group(0)) + r"\b", signature) is not None
+        return (
+            word is not None
+            and re.match(re.escape(word.group(0)) + r"\b", signature) is not None
+        )
 
     def _signature_end(self, func_node, body) -> int:
         """The byte where the signature of func_node, the function or class
         whose body is `body`, ends: after its last child before the body,
         or, for a Ruby endless method (`def f(x) = x + 1`), before its `=`."""
-        endless = self.parser.ext == ".rb" and func_node.type in ("method", "singleton_method")
+        endless = self.parser.ext == ".rb" and func_node.type in (
+            "method",
+            "singleton_method",
+        )
         end = func_node.start_byte
         for child in func_node.children:
             if child == body or (endless and child.type == "="):
@@ -5472,13 +6428,24 @@ class Applier:
             kind = node.child_by_field_name("type")
             if kind is None or kind.type not in ("struct_type", "interface_type"):
                 return None
-            start = node.parent if node.prev_sibling is not None and node.prev_sibling.type == "type" else node
+            start = (
+                node.parent
+                if node.prev_sibling is not None and node.prev_sibling.type == "type"
+                else node
+            )
             return start.start_byte, kind.children[0].end_byte
-        if self.parser.ext in (".rb",) and node.type in ("class", "module", "method", "singleton_method"):
+        if self.parser.ext in (".rb",) and node.type in (
+            "class",
+            "module",
+            "method",
+            "singleton_method",
+        ):
             end = node.children[-1]
             if end.type != "end":
                 return None
-            header = src[node.start_byte : end.start_byte].rstrip().rstrip(b";").rstrip()
+            header = (
+                src[node.start_byte : end.start_byte].rstrip().rstrip(b";").rstrip()
+            )
             return node.start_byte, node.start_byte + len(header)
         return None
 
@@ -5497,16 +6464,28 @@ class Applier:
             return "a constant" if node.children[0].type == "const" else "a variable"
         if node.type == "assignment" and self.parser.ext in (".rb",):
             left = node.named_children[0] if node.named_children else None
-            return "a constant" if left is not None and left.type == "constant" else "a variable"
+            return (
+                "a constant"
+                if left is not None and left.type == "constant"
+                else "a variable"
+            )
         if node.type == "expression_statement":
             block = node.parent
-            in_class = block is not None and block.parent is not None and block.parent.type == "class_definition"
+            in_class = (
+                block is not None
+                and block.parent is not None
+                and block.parent.type == "class_definition"
+            )
             return "a field" if in_class else "a variable"
         if node.type in _C_TYPE_SPECIFIERS:
             return "a forward declaration"
         if node.type == "declaration" and self.parser.ext in C_EXTS + CPP_EXTS:
             name = self.parser.declared_name(node, self.parser.target_leaf(target))
-            return "a constant" if name is not None and self._c_constant(node, name) else "a variable"
+            return (
+                "a constant"
+                if name is not None and self._c_constant(node, name)
+                else "a variable"
+            )
         kinds = {
             "const_spec": "a constant",
             "var_spec": "a variable",
@@ -5539,14 +6518,29 @@ class Applier:
         hint = "depth='full'"
         if node.type == "type_spec":
             hint = "depth='interface' for its methods, or depth='full'"
-        spec = node.child_by_field_name("type") if node.type == "type_definition" else None
-        tag = spec.child_by_field_name("name") if spec is not None and spec.type in _C_TYPE_SPECIFIERS else None
-        if tag is not None and spec.child_by_field_name("body") is None and self.parser.find_container(target) != node:
+        spec = (
+            node.child_by_field_name("type") if node.type == "type_definition" else None
+        )
+        tag = (
+            spec.child_by_field_name("name")
+            if spec is not None and spec.type in _C_TYPE_SPECIFIERS
+            else None
+        )
+        if (
+            tag is not None
+            and spec.child_by_field_name("body") is None
+            and self.parser.find_container(target) != node
+        ):
             # `typedef struct Node Node;` names a struct declared apart.
             keyword = spec.type.split("_")[0]
-            path = ".".join(self.parser.parse_target(target).parts[:-1] + [self.parser.node_text(tag)])
+            path = ".".join(
+                self.parser.parse_target(target).parts[:-1]
+                + [self.parser.node_text(tag)]
+            )
             hint += f", and the {keyword} it names with '{keyword} {path}'"
-        return ApplierError(f"'{target}' is {self._symbol_kind(node, target)}, {reason}; read it with {hint}")
+        return ApplierError(
+            f"'{target}' is {self._symbol_kind(node, target)}, {reason}; read it with {hint}"
+        )
 
     def _get_function_body_node(self, target: str, empty_ok: bool = False):
         """Resolve target to (function node, body block node): the
@@ -5574,7 +6568,13 @@ class Applier:
         body = func_node.child_by_field_name("body")
         if body is None:
             for child in func_node.children:
-                if child.type in ("block", "statement_block", "compound_statement", "body_statement", "constructor_body"):
+                if child.type in (
+                    "block",
+                    "statement_block",
+                    "compound_statement",
+                    "body_statement",
+                    "constructor_body",
+                ):
                     body = child
                     break
         if body is None and self._empty_method(func_node):
@@ -5587,7 +6587,11 @@ class Applier:
         if body is None:
             raise ApplierError(f"Could not find body block for target '{target}'")
         if func_node.type == "arrow_function" and body.type != "statement_block":
-            tool = "replace_function" if func_node.parent.type == "variable_declarator" else "replace_value"
+            tool = (
+                "replace_function"
+                if func_node.parent.type == "variable_declarator"
+                else "replace_value"
+            )
             raise ApplierError(
                 f"'{target}' is an arrow function with an expression body "
                 f"(`(...) => expression`), not a block of statements; rewrite it "
@@ -5612,7 +6616,9 @@ class Applier:
         (_empty_method) ends (_body_opening) and the row of its `end`, the
         same for a method on one line (`def h; end`)."""
         opening = self._body_opening(func_node, None)
-        return self.parser.source_bytes.count(b"\n", 0, opening), func_node.children[-1].start_point[0]
+        return self.parser.source_bytes.count(b"\n", 0, opening), func_node.children[
+            -1
+        ].start_point[0]
 
     @staticmethod
     def _ruby_clause(body):
@@ -5621,14 +6627,23 @@ class Applier:
         method runs (replace_function_body replaces only that)."""
         if body is None or body.type != "body_statement":
             return None
-        return next((c for c in body.named_children if c.type in ("rescue", "else", "ensure")), None)
+        return next(
+            (c for c in body.named_children if c.type in ("rescue", "else", "ensure")),
+            None,
+        )
 
     def _ruby_method_body(self, content: str):
         """The body_statement that Ruby body `content` parses to as the body
         of a method, for _ruby_clause, or None."""
-        root = self.parser.parse(("def _\n" + content + "\nend\n").encode("utf-8")).root_node
+        root = self.parser.parse(
+            ("def _\n" + content + "\nend\n").encode("utf-8")
+        ).root_node
         method = next((c for c in root.named_children if c.type == "method"), None)
-        return next((c for c in method.children if c.type == "body_statement"), None) if method is not None else None
+        return (
+            next((c for c in method.children if c.type == "body_statement"), None)
+            if method is not None
+            else None
+        )
 
     def _ruby_clause_lines(self, func_node, body, base: str, unit: str) -> bytes | None:
         """
@@ -5645,7 +6660,9 @@ class Applier:
         """
         src = self.parser.source_bytes
         end = func_node.children[-1]
-        clauses = [c for c in body.named_children if c.type in ("rescue", "else", "ensure")]
+        clauses = [
+            c for c in body.named_children if c.type in ("rescue", "else", "ensure")
+        ]
         if end.type != "end" or not clauses:
             return None
         parts, held = [], set()
@@ -5653,14 +6670,21 @@ class Applier:
         for clause in clauses:
             then = next((c for c in clause.named_children if c.type == "then"), None)
             if clause.type == "rescue":
-                head = [c for c in clause.children if c.type not in ("then", ";") and "comment" not in c.type]
+                head = [
+                    c
+                    for c in clause.children
+                    if c.type not in ("then", ";") and "comment" not in c.type
+                ]
                 items = (list(then.named_children) if then is not None else []) + [
                     c for c in clause.named_children if "comment" in c.type
                 ]
             else:
                 head = clause.children[:1]
                 items = list(clause.named_children)
-            items = sorted((c for c in items if c.type != "empty_statement"), key=lambda c: c.start_byte)
+            items = sorted(
+                (c for c in items if c.type != "empty_statement"),
+                key=lambda c: c.start_byte,
+            )
             header = src[clause.start_byte : head[-1].end_byte]
             laid_out = laid_out and self._starts_line(clause.start_byte)
             lines, row, last = [header], head[-1].end_point[0], head[-1].end_byte
@@ -5685,9 +6709,14 @@ class Applier:
         stack = [func_node]
         while stack:
             node = stack.pop()
-            if node.end_byte <= clauses[0].start_byte or node.start_byte >= end.start_byte:
+            if (
+                node.end_byte <= clauses[0].start_byte
+                or node.start_byte >= end.start_byte
+            ):
                 continue
-            if node.type == "heredoc_body" or ("comment" in node.type and node.start_byte not in held):
+            if node.type == "heredoc_body" or (
+                "comment" in node.type and node.start_byte not in held
+            ):
                 return None
             stack.extend(node.named_children)
         if laid_out:
@@ -5793,19 +6822,35 @@ class Applier:
             given = new_snippet.replace("\r\n", "\n")
             extra = self._context_literals(start, end, given)
             if shift is not None:
-                text, other = self._matched_content(given, shift, lead=True, extra=extra)
-            elif sum(1 for line in _content_lines(old_snippet) if line.strip(" \t")) == 1:
-                text, other = self._matched_content(given, self._snippet_frame(start, end), lead=False, extra=extra)
+                text, other = self._matched_content(
+                    given, shift, lead=True, extra=extra
+                )
+            elif (
+                sum(1 for line in _content_lines(old_snippet) if line.strip(" \t")) == 1
+            ):
+                text, other = self._matched_content(
+                    given, self._snippet_frame(start, end), lead=False, extra=extra
+                )
             else:
                 depth = self._snippet_frame(start, end)[2]
-                text, other = "\n".join(self._tabbed(given.split("\n"), depth, extra=extra)), None
+                text, other = (
+                    "\n".join(self._tabbed(given.split("\n"), depth, extra=extra)),
+                    None,
+                )
             text = self._parsing_choice(
-                lambda t: source_bytes[:start] + t.encode("utf-8") + source_bytes[end:], text, other
+                lambda t: source_bytes[:start] + t.encode("utf-8") + source_bytes[end:],
+                text,
+                other,
             )
-        self._write_bytes(source_bytes[:start] + text.encode("utf-8") + source_bytes[end:], (start, end))
+        self._write_bytes(
+            source_bytes[:start] + text.encode("utf-8") + source_bytes[end:],
+            (start, end),
+        )
         return "Update successful"
 
-    def _insert_in_body_bytes(self, body_node, anchor_snippet, new_snippet, place, target):
+    def _insert_in_body_bytes(
+        self, body_node, anchor_snippet, new_snippet, place, target
+    ):
         """
         Insert new_snippet after or before the one place anchor_snippet
         matches in a body (_find_snippet). An anchor that ends its line
@@ -5828,9 +6873,15 @@ class Applier:
         After an anchor that ends with the closing brace of the body is
         refused, as that is outside it.
         """
-        start, end, shift = self._find_snippet(body_node, anchor_snippet, target, anchor=True)
+        start, end, shift = self._find_snippet(
+            body_node, anchor_snippet, target, anchor=True
+        )
         body_start, body_end = self._body_search_range(body_node)
-        if place == "after" and self.parser.ext not in (".py", ".rb") and end >= body_end:
+        if (
+            place == "after"
+            and self.parser.ext not in (".py", ".rb")
+            and end >= body_end
+        ):
             raise ApplierError(
                 f"The anchor ends with the closing brace of '{target}', so code after it would be "
                 "outside the body. Anchor on the code before the brace, or insert with at='bottom'."
@@ -5878,14 +6929,32 @@ class Applier:
                 frame = ("", frame[2], frame[2])
             content = "\n".join(lines)
             extra = self._context_literals(point, point, content + "\n")
-            text, other = self._matched_content(content, frame, lead=True, extra=extra, read=shift is None)
+            text, other = self._matched_content(
+                content, frame, lead=True, extra=extra, read=shift is None
+            )
             if place == "after":
                 text = self._into_block(point, line_end, body_end, text, extra)
-                other = other if other is None else self._into_block(point, line_end, body_end, other, extra)
-            text = self._parsing_choice(
-                lambda t: source_bytes[:point] + (t + "\n").encode("utf-8") + source_bytes[point:], text, other
-            ) + "\n"
-        self._write_bytes(source_bytes[:point] + text.encode("utf-8") + source_bytes[point:], (point, point))
+                other = (
+                    other
+                    if other is None
+                    else self._into_block(point, line_end, body_end, other, extra)
+                )
+            text = (
+                self._parsing_choice(
+                    lambda t: (
+                        source_bytes[:point]
+                        + (t + "\n").encode("utf-8")
+                        + source_bytes[point:]
+                    ),
+                    text,
+                    other,
+                )
+                + "\n"
+            )
+        self._write_bytes(
+            source_bytes[:point] + text.encode("utf-8") + source_bytes[point:],
+            (point, point),
+        )
         return "Update successful"
 
     def _find_snippet(self, body_node, snippet: str, target: str, anchor: bool = False):
@@ -5933,7 +7002,11 @@ class Applier:
         if textual:
             # The shifted matches at other places than the exact ones.
             starts = {self._first_code(*span) for span in exact}
-            shifted = [match for match in shifted if self._first_code(match[0], match[1]) not in starts]
+            shifted = [
+                match
+                for match in shifted
+                if self._first_code(match[0], match[1]) not in starts
+            ]
             if shifted:
                 places = sorted(exact + [match[:2] for match in shifted])
                 raise ApplierError(
@@ -6033,14 +7106,21 @@ class Applier:
             if all(
                 got == wanted
                 if kept(k + j)
-                else (wanted.startswith(old) and got.rstrip(b" \t") == new + wanted[len(old) :].rstrip(b" \t"))
+                else (
+                    wanted.startswith(old)
+                    and got.rstrip(b" \t") == new + wanted[len(old) :].rstrip(b" \t")
+                )
                 if wanted.strip(b" \t")
                 else not got.strip(b" \t")
                 for j, (got, wanted) in enumerate(zip(lines[k : k + len(want)], want))
             ):
                 end = rows[k + len(want) - 1][1] + (1 if breaks else 0)
                 if end <= body_end:
-                    shift = (old.decode("utf-8"), new.decode("utf-8"), have.decode("utf-8"))
+                    shift = (
+                        old.decode("utf-8"),
+                        new.decode("utf-8"),
+                        have.decode("utf-8"),
+                    )
                     matches.append((rows[k][0], end, shift))
         return matches
 
@@ -6056,7 +7136,9 @@ class Applier:
                 rows.append(row)
             if len(rows) > 10:
                 break
-        shown = ", ".join(str(row) for row in rows[:10]) + (", ..." if len(rows) > 10 else "")
+        shown = ", ".join(str(row) for row in rows[:10]) + (
+            ", ..." if len(rows) > 10 else ""
+        )
         return f"line {shown}" if len(rows) == 1 else f"lines {shown}"
 
     def _first_code(self, start: int, end: int) -> int:
@@ -6078,7 +7160,9 @@ class Applier:
         first = source_bytes[start : start + 4].decode("utf-8", "ignore")[:1]
         last = source_bytes[max(end - 4, start) : end].decode("utf-8", "ignore")[-1:]
         after = source_bytes[end : end + 4].decode("utf-8", "ignore")[:1]
-        return self._splits_token(start, first, before) or self._splits_token(end, last, after)
+        return self._splits_token(start, first, before) or self._splits_token(
+            end, last, after
+        )
 
     def _splits_token(self, at: int, inner: str, outer: str) -> bool:
         """
@@ -6117,7 +7201,9 @@ class Applier:
         """Whether `node` (from _node_around) is text, the words of a comment
         or string literal (_TEXT_NODES), rather than code: no token that
         opens or closes a string, and not in an interpolation's code."""
-        if not node.child_count and (not node.is_named or node.type in _STRING_DELIMITERS):
+        if not node.child_count and (
+            not node.is_named or node.type in _STRING_DELIMITERS
+        ):
             return False
         while node is not None:
             if "comment" in node.type or node.type in _TEXT_NODES:
@@ -6195,15 +7281,21 @@ class Applier:
         that a new line of code must not go into. A docstring's lines are
         indented like code."""
         literal = self._literal_around(at)
-        return literal is not None and not self._literal_moves(literal, self.parser.source_bytes)
+        return literal is not None and not self._literal_moves(
+            literal, self.parser.source_bytes
+        )
 
     def _within_text(self, start: int, end: int) -> bool:
         """Whether the bytes [start, end) of the file are all in one comment
         or string literal (_in_text): its text, not code."""
-        node = self.parser.tree.root_node.descendant_for_byte_range(start, max(start, end - 1))
+        node = self.parser.tree.root_node.descendant_for_byte_range(
+            start, max(start, end - 1)
+        )
         return node is not None and self._in_text(node)
 
-    def _context_literals(self, start: int, end: int, text: str) -> list[tuple[range, bool]]:
+    def _context_literals(
+        self, start: int, end: int, text: str
+    ) -> list[tuple[range, bool]]:
         """
         The lines of the content `text`, written in place of the file's
         bytes [start, end), that start inside a multi-line string literal
@@ -6233,9 +7325,15 @@ class Applier:
                 continue
             if node.type in types:
                 if node.start_byte < start or node.end_byte > stop:
-                    rows = [i for i, at in enumerate(offsets, 1) if node.start_byte < at < node.end_byte]
+                    rows = [
+                        i
+                        for i, at in enumerate(offsets, 1)
+                        if node.start_byte < at < node.end_byte
+                    ]
                     if rows:
-                        moves = self._context_literal_moves(node, new, start, stop - end)
+                        moves = self._context_literal_moves(
+                            node, new, start, stop - end
+                        )
                         result.append((range(rows[0], rows[-1] + 1), moves))
                 continue
             stack.extend(node.children)
@@ -6248,7 +7346,11 @@ class Applier:
         that starts where `node` does before the content, or ends where it
         does after it, as the content, not yet indented as it will be, may
         have taken a docstring out of its function in `new`."""
-        at = node.start_byte + 1 if node.start_byte < start else node.end_byte - delta - 1
+        at = (
+            node.start_byte + 1
+            if node.start_byte < start
+            else node.end_byte - delta - 1
+        )
         origin = self._literal_around(at)
         if origin is None:
             return self._literal_moves(node, new)
@@ -6260,11 +7362,16 @@ class Applier:
         result `make(text)` would not parse while `make(other)` would."""
         if other is None or other == text or self.parser.ext != ".py":
             return text
-        if _python_syntax_error(make(text)) is None or _python_syntax_error(make(other)) is not None:
+        if (
+            _python_syntax_error(make(text)) is None
+            or _python_syntax_error(make(other)) is not None
+        ):
             return text
         return other
 
-    def _into_block(self, point: int, line_end: int, body_end: int, text: str, extra) -> str:
+    def _into_block(
+        self, point: int, line_end: int, body_end: int, text: str, extra
+    ) -> str:
         """
         The lines `text` that insert_in_body puts at `point`, below an
         anchor whose line ends at `line_end`, moved into the block that
@@ -6277,9 +7384,13 @@ class Applier:
         block comment, the lines are text: a deeper line below is aligned
         text, no block.
         """
-        around = self.parser.tree.root_node.descendant_for_byte_range(line_end, line_end)
+        around = self.parser.tree.root_node.descendant_for_byte_range(
+            line_end, line_end
+        )
         if self._literal_around(point) is not None or (
-            around is not None and "comment" in around.type and around.end_byte > line_end
+            around is not None
+            and "comment" in around.type
+            and around.end_byte > line_end
         ):
             return text
         src = self.parser.source_bytes
@@ -6296,7 +7407,12 @@ class Applier:
         below = self._get_indent(src[pos:stop].decode("utf-8"))
         lines = text.split("\n")
         first = next((line for line in lines if line.strip(" \t")), None)
-        if first is None or self._get_indent(first) != own or len(below) <= len(own) or not below.startswith(own):
+        if (
+            first is None
+            or self._get_indent(first) != own
+            or len(below) <= len(own)
+            or not below.startswith(own)
+        ):
             return text
         return "\n".join(self._shift_content(lines, own, below, extra))
 
@@ -6310,7 +7426,11 @@ class Applier:
         line = src[line_start : node.start_byte]
         at = line_start + len(line) - len(line.lstrip(b" \t"))
         comment = self.parser.tree.root_node.descendant_for_byte_range(at, at + 1)
-        if comment is not None and "comment" in comment.type and comment.start_byte < line_start:
+        if (
+            comment is not None
+            and "comment" in comment.type
+            and comment.start_byte < line_start
+        ):
             return comment.start_point[0]
         return node.start_point[0]
 
@@ -6335,7 +7455,12 @@ class Applier:
         return "", before if not before.strip(" \t") else depth, depth
 
     def _matched_content(
-        self, content: str, shift: tuple[str, str, str], lead: bool, extra=None, read: bool = False
+        self,
+        content: str,
+        shift: tuple[str, str, str],
+        lead: bool,
+        extra=None,
+        read: bool = False,
     ) -> tuple[str, str | None]:
         """
         content (CRLF read as LF) indented as the snippet it goes with was
@@ -6373,7 +7498,11 @@ class Applier:
             row for rows, moves in extra or [] if not moves for row in rows
         }
         # The shape is told from the lines as given, before tabs.
-        begins = [i for i, line in enumerate(given) if (lead or i) and line.strip(" \t") and i not in literal]
+        begins = [
+            i
+            for i, line in enumerate(given)
+            if (lead or i) and line.strip(" \t") and i not in literal
+        ]
         moved = self._shift_content(lines, old, new, extra)
         if not lead:
             moved[0] = lines[0]
@@ -6383,11 +7512,19 @@ class Applier:
         later = [i for i in begins if i]
         if all(given[i].startswith(depth) for i in begins):
             return text, moved
-        if read and lead and later and not self._get_indent(given[0]) and all(given[i].startswith(depth) for i in later):
+        if (
+            read
+            and lead
+            and later
+            and not self._get_indent(given[0])
+            and all(given[i].startswith(depth) for i in later)
+        ):
             return "\n".join([depth + lines[0]] + lines[1:]), moved
         return moved, None if lead else text
 
-    def _shift_content(self, lines: list[str], old: str, new: str, extra=None) -> list[str]:
+    def _shift_content(
+        self, lines: list[str], old: str, new: str, extra=None
+    ) -> list[str]:
         """
         Caller content `lines` moved as a line of code indented `old` moves
         to `new` (_shift_line), each line keeping its indentation relative
@@ -6405,7 +7542,11 @@ class Applier:
             result.append(moved if moved is not None else new + line.lstrip(" \t"))
         for rows, shifts in self._literal_rows(lines) + (extra or []):
             kept = lines[rows.start : rows.stop]
-            moved = [self._shift_line(line, old, new) for line in kept] if shifts else [None]
+            moved = (
+                [self._shift_line(line, old, new) for line in kept]
+                if shifts
+                else [None]
+            )
             result[rows.start : rows.stop] = kept if None in moved else moved
         return result
 
@@ -6420,7 +7561,9 @@ class Applier:
         """
         source_bytes = self.parser.source_bytes
         line_start = source_bytes.rfind(b"\n", 0, start) + 1
-        if not source_bytes[start:end].strip() or source_bytes[line_start:start].strip(b" \t"):
+        if not source_bytes[start:end].strip() or source_bytes[line_start:start].strip(
+            b" \t"
+        ):
             return start, end
         if source_bytes[end - 1 : end] == b"\n":
             return line_start, end
@@ -6440,7 +7583,9 @@ class Applier:
         if self.parser.ext != ".py":
             return
         statements = [c for c in body_node.named_children if c.type != "comment"]
-        if statements and all(start <= c.start_byte and c.end_byte <= end for c in statements):
+        if statements and all(
+            start <= c.start_byte and c.end_byte <= end for c in statements
+        ):
             raise ApplierError(
                 f"Deleting the snippet would leave the body of '{target}' without a statement, "
                 "which Python does not allow. Replace it with `pass` (replace_in_body), or delete "
@@ -6486,7 +7631,11 @@ class Applier:
         ext = self.parser.ext
         # Not a comment after the `}` that the JS/TS grammar puts in the body.
         # An empty Ruby method has no body node (_empty_method).
-        stmts = [] if body is None else [c for c in body.named_children if c.end_byte <= self._code_end(body)]
+        stmts = (
+            []
+            if body is None
+            else [c for c in body.named_children if c.end_byte <= self._code_end(body)]
+        )
         if len(stmts) == 1 and stmts[0].type == "statement_list":
             # Go wraps a block's statements in a statement_list that ends on the `}` line
             stmts = list(stmts[0].named_children)
@@ -6507,7 +7656,9 @@ class Applier:
             )
         else:
             # Where the body opens: after a signature over several lines, too.
-            open_row = self.parser.source_bytes.count(b"\n", 0, self._body_opening(func_node, body))
+            open_row = self.parser.source_bytes.count(
+                b"\n", 0, self._body_opening(func_node, body)
+            )
             compact = bool(stmts) and stmts[0].start_point[0] == open_row
             if ext == ".rb" and func_node.children[-1].type == "end":
                 last_row = body.end_point[0] if body is not None else open_row
@@ -6550,15 +7701,24 @@ class Applier:
         string = node.named_children[0]
         if string.type not in ("string", "concatenated_string"):
             return False
-        parts = [c for c in string.named_children if c.type == "string"] if string.type == "concatenated_string" else [string]
-        return all(not re.match(rb"[a-zA-Z]*", part.text).group().lower().strip(b"ru") for part in parts)
+        parts = (
+            [c for c in string.named_children if c.type == "string"]
+            if string.type == "concatenated_string"
+            else [string]
+        )
+        return all(
+            not re.match(rb"[a-zA-Z]*", part.text).group().lower().strip(b"ru")
+            for part in parts
+        )
 
     def _prepend_to_body(self, target: str, content: str) -> str:
         """
         Insert content at the top of a function body, preserving existing statements.
         """
         insert_line, target_indent = self._body_insert_point(target, "top")
-        content_lines = self._reindent(self._tabbed(_content_lines(content), target_indent), target_indent)
+        content_lines = self._reindent(
+            self._tabbed(_content_lines(content), target_indent), target_indent
+        )
         self.lines = self.lines[:insert_line] + content_lines + self.lines[insert_line:]
         return self._save()
 
@@ -6567,7 +7727,9 @@ class Applier:
         Insert content at the bottom of a function body, preserving existing statements.
         """
         insert_line, target_indent = self._body_insert_point(target, "bottom")
-        content_lines = self._reindent(self._tabbed(_content_lines(content), target_indent), target_indent)
+        content_lines = self._reindent(
+            self._tabbed(_content_lines(content), target_indent), target_indent
+        )
         self.lines = self.lines[:insert_line] + content_lines + self.lines[insert_line:]
         return self._save()
 
@@ -6604,7 +7766,9 @@ class Applier:
         # The symbol's indentation, which a comment above it need not have
         # (a Ruby `=begin` is at column 0).
         target_indent = self._get_indent(self.lines[first.start_point[0]])
-        content_lines = self._sibling_content(content, target_indent, range(first.start_point[0], last.end_point[0] + 1))
+        content_lines = self._sibling_content(
+            content, target_indent, range(first.start_point[0], last.end_point[0] + 1)
+        )
 
         # The sibling above, a comment at the end of its line not counted.
         # A comment above keeps the blank lines below it, unless it is
@@ -6613,7 +7777,12 @@ class Applier:
         top = insert_line - near[1] if near is not None else insert_line
         far = self._sibling_below(first, last, separator)
         below, above = self._sibling_gaps(
-            first.parent, (first, last), content_lines, near, far, self._stacked_beyond(near, upward=True)
+            first.parent,
+            (first, last),
+            content_lines,
+            near,
+            far,
+            self._stacked_beyond(near, upward=True),
         )
         gap_above = [""] * above if near is not None else []
         gap_below = [""] * below
@@ -6661,7 +7830,9 @@ class Applier:
         # Below the comment lines that end its code (_rows_below).
         insert_line = self._rows_below(first, last, separator)
         target_indent = self._get_indent(self.lines[first.start_point[0]])
-        content_lines = self._sibling_content(content, target_indent, range(first.start_point[0], last.end_point[0] + 1))
+        content_lines = self._sibling_content(
+            content, target_indent, range(first.start_point[0], last.end_point[0] + 1)
+        )
 
         # The next symbol's leading comment, decorators or `export` start
         # it; the blank lines before it are replaced.
@@ -6669,9 +7840,16 @@ class Applier:
         bottom = insert_line + near[1] if near is not None else insert_line
         top = first.start_point[0]
         comment_range = self._find_leading_comment_range(top)
-        far = self._sibling_above(first, comment_range[0] if comment_range is not None else top)
+        far = self._sibling_above(
+            first, comment_range[0] if comment_range is not None else top
+        )
         above, below = self._sibling_gaps(
-            last.parent, (first, last), content_lines, near, far, self._stacked_beyond(near, upward=False)
+            last.parent,
+            (first, last),
+            content_lines,
+            near,
+            far,
+            self._stacked_beyond(near, upward=False),
         )
         gap_above = [""] * above
         gap_below = [""] * below if near is not None else []
@@ -6697,7 +7875,9 @@ class Applier:
         while lines and not lines[-1].strip():
             lines.pop()
         if not lines:
-            raise ApplierError("content is empty: pass the source of the code to insert")
+            raise ApplierError(
+                "content is empty: pass the source of the code to insert"
+            )
         lines = self._from_read_shape(lines, indent)
         return self._reindent(self._tabbed(lines, indent, rows), indent)
 
@@ -6713,7 +7893,14 @@ class Applier:
 
         def definition(item) -> bool:
             if isinstance(item, list):
-                code = next((line.strip() for line in item if line.strip() and not line.strip().startswith("#")), "")
+                code = next(
+                    (
+                        line.strip()
+                        for line in item
+                        if line.strip() and not line.strip().startswith("#")
+                    ),
+                    "",
+                )
                 return re.match(r"(@|class\b|def\b|async\s+def\b)", code) is not None
             return item is not None and item.type in (
                 "function_definition",
@@ -6737,8 +7924,13 @@ class Applier:
             lines = item
             if self.parser.ext == ".py":
                 old = self._get_indent(lines[0])
-                lines = [line[len(old) :] if line.startswith(old) else line for line in lines]
-            rows, stack = set(), [self.parser.parse("\n".join(lines).encode("utf-8")).root_node]
+                lines = [
+                    line[len(old) :] if line.startswith(old) else line for line in lines
+                ]
+            rows, stack = (
+                set(),
+                [self.parser.parse("\n".join(lines).encode("utf-8")).root_node],
+            )
             while stack:
                 node = stack.pop()
                 if "comment" in node.type:
@@ -6747,11 +7939,19 @@ class Applier:
                     stack.extend(node.children)
                 elif node.end_byte > node.start_byte:
                     rows.update(range(node.start_point[0], node.end_point[0] + 1))
-            return len(rows) > 1 or any(self._block_line(item[row]) for row in rows if row < len(item))
+            return len(rows) > 1 or any(
+                self._block_line(item[row]) for row in rows if row < len(item)
+            )
         first, last = item if isinstance(item, tuple) else (item, item)
-        if first.type in ("function_definition", "class_definition", "decorated_definition"):
+        if first.type in (
+            "function_definition",
+            "class_definition",
+            "decorated_definition",
+        ):
             return True
-        return self._last_row(last) > first.start_point[0] or self._block_line(self.lines[first.start_point[0]])
+        return self._last_row(last) > first.start_point[0] or self._block_line(
+            self.lines[first.start_point[0]]
+        )
 
     def _block_line(self, line: str) -> bool:
         """Whether a line of code is a definition with a body, for
@@ -6766,7 +7966,9 @@ class Applier:
         code = re.sub(r"\s*(//.*|/\*.*?\*/)$", "", code)
         return code.rstrip("; \t").endswith("}")
 
-    def _sibling_gaps(self, parent, target, content: list[str], near, far, beyond=None) -> tuple[int, int]:
+    def _sibling_gaps(
+        self, parent, target, content: list[str], near, far, beyond=None
+    ) -> tuple[int, int]:
         """
         The blank lines that insert_sibling puts between `target` (the
         first and last nodes of the symbol that the content goes beside)
@@ -6829,7 +8031,10 @@ class Applier:
         node = near[0]
         if upward:
             comment_range = self._find_leading_comment_range(node.start_point[0])
-            other = self._sibling_above(node, comment_range[0] if comment_range is not None else node.start_point[0])
+            other = self._sibling_above(
+                node,
+                comment_range[0] if comment_range is not None else node.start_point[0],
+            )
         else:
             other = self._sibling_below(node, node, self._line_sharing(node, node)[1])
         if other is None or other[0] is None or self._is_block(other[0]):
@@ -6848,18 +8053,24 @@ class Applier:
         """
         siblings = first.parent.named_children if first.parent is not None else []
         above = [
-            s for s in siblings
-            if self._last_row(s) < top and ("comment" not in s.type or self._starts_line(s.start_byte))
+            s
+            for s in siblings
+            if self._last_row(s) < top
+            and ("comment" not in s.type or self._starts_line(s.start_byte))
         ]
         if not above or above[-1].type == "access_specifier":
             return None
         indent = self._get_indent(self.lines[first.start_point[0]])
-        if "comment" in above[-1].type and not self._indented_deeper(self.lines[above[-1].start_point[0]], indent):
+        if "comment" in above[-1].type and not self._indented_deeper(
+            self.lines[above[-1].start_point[0]], indent
+        ):
             return None
         row = top
         while row > 0 and not self.lines[row - 1].strip(" \t"):
             row -= 1
-        return next((s for s in reversed(above) if "comment" not in s.type), None), top - row
+        return next(
+            (s for s in reversed(above) if "comment" not in s.type), None
+        ), top - row
 
     def _sibling_below(self, first, last, separator):
         """
@@ -6891,12 +8102,21 @@ class Applier:
         for content that is none (_is_import_line)."""
         if last is None or "comment" in last.type:
             return self._sibling_gap(parent, last, content)
-        preamble = self._is_import(last) or last.type in ("package_clause", "package_declaration")
+        preamble = self._is_import(last) or last.type in (
+            "package_clause",
+            "package_declaration",
+        )
         if preamble and not self._is_import_line(content):
             return self._sibling_gap(parent, last, content)
         comment_range = self._find_leading_comment_range(last.start_point[0])
-        far = self._sibling_above(last, comment_range[0] if comment_range is not None else last.start_point[0])
-        if far is not None and start is not None and (far[0] is None or far[0].start_byte <= start.start_byte):
+        far = self._sibling_above(
+            last, comment_range[0] if comment_range is not None else last.start_point[0]
+        )
+        if (
+            far is not None
+            and start is not None
+            and (far[0] is None or far[0].start_byte <= start.start_byte)
+        ):
             far = None
         return self._sibling_gaps(parent, (last, last), content, None, far)[0]
 
@@ -6904,8 +8124,18 @@ class Applier:
         """Whether the first line of code of the content `lines` is an
         import, an include or a `require` (for _gap_after, which stacks it
         under the file's own)."""
-        code = next((line.strip() for line in lines if line.strip() and not self._is_comment_line(line)), "")
-        return re.match(r"(import|from|require|require_relative)\b|#\s*include\b", code) is not None
+        code = next(
+            (
+                line.strip()
+                for line in lines
+                if line.strip() and not self._is_comment_line(line)
+            ),
+            "",
+        )
+        return (
+            re.match(r"(import|from|require|require_relative)\b|#\s*include\b", code)
+            is not None
+        )
 
     def insert_sibling(self, target: str, content: str, position: str) -> str:
         """
@@ -6965,7 +8195,9 @@ class Applier:
             key_node = pair.child_by_field_name("key")
             if key_node is None and pair.named_children:
                 key_node = pair.named_children[0]
-            if key_node is not None and _python_keys_equal(self.parser.node_text(key_node), key):
+            if key_node is not None and _python_keys_equal(
+                self.parser.node_text(key_node), key
+            ):
                 return pair
         return None
 
@@ -6991,10 +8223,14 @@ class Applier:
         for i in range(n, len(parts)):
             pair = self._find_python_pair(dict_node, parts[i])
             if pair is None:
-                raise ApplierError(f"Key {parts[i]} not found in dict '{'.'.join(parts[:i])}'")
+                raise ApplierError(
+                    f"Key {parts[i]} not found in dict '{'.'.join(parts[:i])}'"
+                )
             value = pair.child_by_field_name("value")
             if value is None or value.type != "dictionary":
-                raise ApplierError(f"'{'.'.join(parts[: i + 1])}' is not a dict literal")
+                raise ApplierError(
+                    f"'{'.'.join(parts[: i + 1])}' is not a dict literal"
+                )
             dict_node = value
         return dict_node
 
@@ -7010,7 +8246,9 @@ class Applier:
         if self._find_python_pair(dict_node, key) is not None:
             raise self._duplicate_key(key, target, f"{target}.{key}")
         entries = [
-            c for c in dict_node.named_children if c.type in ("pair", "dictionary_splat")
+            c
+            for c in dict_node.named_children
+            if c.type in ("pair", "dictionary_splat")
         ]
         self._insert_entry(
             dict_node,
@@ -7034,7 +8272,9 @@ class Applier:
         if pair is None:
             raise ApplierError(f"Key {key} not found in dict '{target}'")
         entries = [
-            c for c in dict_node.named_children if c.type in ("pair", "dictionary_splat")
+            c
+            for c in dict_node.named_children
+            if c.type in ("pair", "dictionary_splat")
         ]
         self._delete_entry(dict_node, entries, entries.index(pair))
         return "Update successful"
@@ -7138,7 +8378,13 @@ class Applier:
             # parentheses: it ends with the `)`, and its `from` starts the
             # line of the `(`.
             self._insert_entry(
-                stmt, name_nodes, name, expand_empty=False, empty_trailing_comma=False, default_unit="    ", at=index
+                stmt,
+                name_nodes,
+                name,
+                expand_empty=False,
+                empty_trailing_comma=False,
+                default_unit="    ",
+                at=index,
             )
             return "Update successful"
         if index < len(name_nodes):
@@ -7146,7 +8392,9 @@ class Applier:
         else:
             offset, insertion = name_nodes[-1].end_byte, f", {name}"
         source_bytes = self.parser.source_bytes
-        new_bytes = source_bytes[:offset] + insertion.encode("utf-8") + source_bytes[offset:]
+        new_bytes = (
+            source_bytes[:offset] + insertion.encode("utf-8") + source_bytes[offset:]
+        )
         self._write_bytes(new_bytes)
         return "Update successful"
 
@@ -7189,7 +8437,11 @@ class Applier:
         and for a TS `type b`."""
 
         def imported(node, data: bytes) -> str:
-            inner = node.child_by_field_name("name") if node.type in ("aliased_import", "import_specifier") else None
+            inner = (
+                node.child_by_field_name("name")
+                if node.type in ("aliased_import", "import_specifier")
+                else None
+            )
             node = node if inner is None else inner
             return data[node.start_byte : node.end_byte].decode("utf-8")
 
@@ -7198,14 +8450,22 @@ class Applier:
 
         if self.parser.ext == ".py":
             data = f"from m import {name}\n".encode("utf-8")
-            statement = next(iter(self.parser.parse(data).root_node.named_children), None)
+            statement = next(
+                iter(self.parser.parse(data).root_node.named_children), None
+            )
             new = []
             if statement is not None and statement.type == "import_from_statement":
                 new = statement.children_by_field_name("name")
         else:
             data = f'import {{ {name} }} from "m";\n'.encode("utf-8")
-            clause = self._find_js_named_imports_clause(self.parser.parse(data).root_node)
-            new = [c for c in clause.named_children if c.type == "import_specifier"] if clause is not None else []
+            clause = self._find_js_named_imports_clause(
+                self.parser.parse(data).root_node
+            )
+            new = (
+                [c for c in clause.named_children if c.type == "import_specifier"]
+                if clause is not None
+                else []
+            )
         text = imported(new[0], data) if len(new) == 1 else name.strip()
         src = self.parser.source_bytes
         index = _sorted_index([keys(imported(node, src)) for node in names], keys(text))
@@ -7234,7 +8494,9 @@ class Applier:
             named_imports = self._find_js_named_imports_clause(child)
             if named_imports is None:
                 continue
-            specs = [c for c in named_imports.named_children if c.type == "import_specifier"]
+            specs = [
+                c for c in named_imports.named_children if c.type == "import_specifier"
+            ]
             return child, named_imports, specs
         return None, None, []
 
@@ -7332,14 +8594,18 @@ class Applier:
         # mixed `import Default, {} from "mod"` fragment that's invalid.
         if len(specs) == 1:
             import_clause = named_imports.parent
-            siblings = [c for c in import_clause.named_children if c.type != "named_imports"] if import_clause else []
+            siblings = (
+                [c for c in import_clause.named_children if c.type != "named_imports"]
+                if import_clause
+                else []
+            )
             if not siblings:
                 start_line = stmt.start_point[0]
                 end_line = stmt.end_point[0] + 1
                 self.lines = self.lines[:start_line] + self.lines[end_line:]
                 return self._save()
             raise ApplierError(
-                f"Removing the last name from `import Default, {{ {name} }} from \"{module}\"` "
+                f'Removing the last name from `import Default, {{ {name} }} from "{module}"` '
                 "would leave an invalid empty braces fragment. Use `remove_import` to remove the whole "
                 "statement, then re-add the default binding with `add_import`."
             )
@@ -7430,10 +8696,13 @@ class Applier:
         pattern = self._parameter_pattern(param_node)
         if pattern is not None:
             return [self._text(n, src) for n in self._bound_names(pattern, src)]
-        if param_node.type in ("parameter_declaration", "variadic_parameter_declaration") and (
-            self.parser.ext == ".go"
-        ):
-            return [self._text(n, src) for n in param_node.children_by_field_name("name")]
+        if param_node.type in (
+            "parameter_declaration",
+            "variadic_parameter_declaration",
+        ) and (self.parser.ext == ".go"):
+            return [
+                self._text(n, src) for n in param_node.children_by_field_name("name")
+            ]
         name = self._parameter_name(param_node, src)
         return [name] if name else []
 
@@ -7454,7 +8723,11 @@ class Applier:
             node = node.child_by_field_name("pattern")
         if node is not None and node.type == "assignment_pattern":
             node = node.child_by_field_name("left")
-        if node is not None and node.type in ("object_pattern", "array_pattern", "destructured_parameter"):
+        if node is not None and node.type in (
+            "object_pattern",
+            "array_pattern",
+            "destructured_parameter",
+        ):
             return node
         return None
 
@@ -7468,7 +8741,11 @@ class Applier:
         if node is None:
             return []
         if node.type in ("identifier", "shorthand_property_identifier_pattern"):
-            return [] if self.parser.ext == ".rb" and self._text(node, src) == "_" else [node]
+            return (
+                []
+                if self.parser.ext == ".rb" and self._text(node, src) == "_"
+                else [node]
+            )
         if node.type == "pair_pattern":
             return self._bound_names(node.child_by_field_name("value"), src)
         if node.type in ("object_assignment_pattern", "assignment_pattern"):
@@ -7476,8 +8753,18 @@ class Applier:
         if node.type == "splat_parameter":
             name = node.child_by_field_name("name")
             return [name] if name is not None else []
-        if node.type in ("rest_pattern", "object_pattern", "array_pattern", "destructured_parameter"):
-            return [n for c in node.named_children if "comment" not in c.type for n in self._bound_names(c, src)]
+        if node.type in (
+            "rest_pattern",
+            "object_pattern",
+            "array_pattern",
+            "destructured_parameter",
+        ):
+            return [
+                n
+                for c in node.named_children
+                if "comment" not in c.type
+                for n in self._bound_names(c, src)
+            ]
         return []
 
     def _remove_bound_name(self, pattern, name: str) -> None:
@@ -7492,12 +8779,24 @@ class Applier:
         holes, before it.
         """
         elements = [c for c in pattern.named_children if "comment" not in c.type]
-        idx = next(i for i, e in enumerate(elements) if name in [self._text(n) for n in self._bound_names(e)])
+        idx = next(
+            i
+            for i, e in enumerate(elements)
+            if name in [self._text(n) for n in self._bound_names(e)]
+        )
         element = elements[idx]
         if [self._text(n) for n in self._bound_names(element)] != [name]:
             nested = element
-            while nested.type not in ("object_pattern", "array_pattern", "destructured_parameter"):
-                field = {"pair_pattern": "value", "object_assignment_pattern": "left", "assignment_pattern": "left"}
+            while nested.type not in (
+                "object_pattern",
+                "array_pattern",
+                "destructured_parameter",
+            ):
+                field = {
+                    "pair_pattern": "value",
+                    "object_assignment_pattern": "left",
+                    "assignment_pattern": "left",
+                }
                 if nested.type in field:
                     nested = nested.child_by_field_name(field[nested.type])
                 else:
@@ -7562,15 +8861,25 @@ class Applier:
         if ellipsis is not None:
             # `int a...` is `int a, ...`: the new parameter goes before the
             # `...`, which stays on it (`int a, int b...`).
-            new_bytes = source_bytes[:ellipsis] + f", {parameter}".encode("utf-8") + source_bytes[ellipsis:]
+            new_bytes = (
+                source_bytes[:ellipsis]
+                + f", {parameter}".encode("utf-8")
+                + source_bytes[ellipsis:]
+            )
         elif void is not None:
             # A C or C++ `(void)` lists no parameters: the new one takes the
             # place of the `void`.
-            new_bytes = source_bytes[: void.start_byte] + parameter.encode("utf-8") + source_bytes[void.end_byte :]
+            new_bytes = (
+                source_bytes[: void.start_byte]
+                + parameter.encode("utf-8")
+                + source_bytes[void.end_byte :]
+            )
         elif self._is_bare_arrow_parameter(params):
             # `x => ...` takes a second parameter only in parentheses.
             old = self.parser.node_text(params)
-            pair = f"{parameter}, {old}" if position == "start" else f"{old}, {parameter}"
+            pair = (
+                f"{parameter}, {old}" if position == "start" else f"{old}, {parameter}"
+            )
             new_bytes = (
                 source_bytes[: params.start_byte]
                 + f"({pair})".encode("utf-8")
@@ -7602,7 +8911,9 @@ class Applier:
         self._write_bytes(new_bytes)
         return "Update successful"
 
-    def _add_parameter_line(self, params, existing: list, parameter: str, before: int | None) -> bytes | None:
+    def _add_parameter_line(
+        self, params, existing: list, parameter: str, before: int | None
+    ) -> bytes | None:
         """
         The source with `parameter` added to a parameter list written one
         parameter per line, on a line of its own at the indentation of the
@@ -7632,12 +8943,18 @@ class Applier:
             first = existing[before]
             if self._starts_line(first.start_byte):
                 indent = self._own_line_indent([first], "")
-            elif before == 0 and len(existing) > 1 and self._starts_line(existing[1].start_byte):
+            elif (
+                before == 0
+                and len(existing) > 1
+                and self._starts_line(existing[1].start_byte)
+            ):
                 indent = self._own_line_indent([existing[1]], "")
             else:
                 return None
             at = first
-            for c in reversed([c for c in params.children if c.end_byte <= first.start_byte]):
+            for c in reversed(
+                [c for c in params.children if c.end_byte <= first.start_byte]
+            ):
                 if "comment" not in c.type or not self._starts_line(c.start_byte):
                     break
                 if c.end_point[0] + 1 < at.start_point[0]:
@@ -7683,16 +9000,27 @@ class Applier:
         line, which gets the parameter inline.
         """
         open_paren, close_paren = params.children[0], params.children[-1]
-        if open_paren.type != "(" or close_paren.type != ")" or close_paren.start_point[0] == open_paren.end_point[0]:
+        if (
+            open_paren.type != "("
+            or close_paren.type != ")"
+            or close_paren.start_point[0] == open_paren.end_point[0]
+        ):
             return None
         src = self.parser.source_bytes
         after = open_paren
         for child in params.children[1:-1]:
-            if "comment" in child.type and child.end_point[0] < close_paren.start_point[0]:
+            if (
+                "comment" in child.type
+                and child.end_point[0] < close_paren.start_point[0]
+            ):
                 after = child
-        opener_line = src[src.rfind(b"\n", 0, open_paren.start_byte) + 1 : open_paren.start_byte].decode("utf-8")
+        opener_line = src[
+            src.rfind(b"\n", 0, open_paren.start_byte) + 1 : open_paren.start_byte
+        ].decode("utf-8")
         ext = self.parser.ext
-        unit = self._indent_unit({".py": "    ", ".java": "    ", ".go": "\t"}.get(ext, "  "))
+        unit = self._indent_unit(
+            {".py": "    ", ".java": "    ", ".go": "\t"}.get(ext, "  ")
+        )
         indent = opener_line[: len(opener_line) - len(opener_line.lstrip(" \t"))] + unit
         comma = "," if self._trailing_parameter_comma(params) else ""
         close_line = src.rfind(b"\n", 0, close_paren.start_byte) + 1
@@ -7737,16 +9065,30 @@ class Applier:
         tree = self.parser.parse(new_bytes)
         bare = self._is_bare_arrow_parameter(params)
         wanted = "formal_parameters" if bare else params.type
-        node = tree.root_node.descendant_for_byte_range(params.start_byte, params.start_byte)
-        while node is not None and not (node.type == wanted and node.start_byte == params.start_byte):
+        node = tree.root_node.descendant_for_byte_range(
+            params.start_byte, params.start_byte
+        )
+        while node is not None and not (
+            node.type == wanted and node.start_byte == params.start_byte
+        ):
             node = node.parent
         if node is None:
             return
         if bare:
             before = [self.parser.node_text(params)]
         else:
-            before = [n for c in params.named_children if "comment" not in c.type for n in self._parameter_names(c)]
-        after = [n for c in node.named_children if "comment" not in c.type for n in self._parameter_names(c, new_bytes)]
+            before = [
+                n
+                for c in params.named_children
+                if "comment" not in c.type
+                for n in self._parameter_names(c)
+            ]
+        after = [
+            n
+            for c in node.named_children
+            if "comment" not in c.type
+            for n in self._parameter_names(c, new_bytes)
+        ]
         blank = ("_",) if self.parser.ext in (".go", ".java", ".rb") else ()
         for name in after:
             if name not in blank and after.count(name) > max(1, before.count(name)):
@@ -7759,7 +9101,10 @@ class Applier:
         if self.parser.ext not in C_EXTS + CPP_EXTS or len(existing) != 1:
             return None
         node = existing[0]
-        if node.type != "parameter_declaration" or node.child_by_field_name("declarator") is not None:
+        if (
+            node.type != "parameter_declaration"
+            or node.child_by_field_name("declarator") is not None
+        ):
             return None
         return node if self.parser.node_text(node).strip() == "void" else None
 
@@ -7787,7 +9132,11 @@ class Applier:
         """The parameters of a parameter list, comments left out, and the
         `...` of a C++ variadic function (`f(int a, ...)`), which is a bare
         token there rather than a node of its own like C's."""
-        return [c for c in params.children if (c.is_named and "comment" not in c.type) or c.type == "..."]
+        return [
+            c
+            for c in params.children
+            if (c.is_named and "comment" not in c.type) or c.type == "..."
+        ]
 
     def _stays_last(self, param_node) -> bool:
         """
@@ -7805,23 +9154,39 @@ class Applier:
         if ext == ".py":
             return self._is_kwargs(param_node)
         if ext in _JS_EXTS:
-            pattern = param_node.child_by_field_name("pattern") if kind == "required_parameter" else None
+            pattern = (
+                param_node.child_by_field_name("pattern")
+                if kind == "required_parameter"
+                else None
+            )
             return (pattern.type if pattern is not None else kind) == "rest_pattern"
         if ext == ".go":
             return kind == "variadic_parameter_declaration"
         if ext == ".java":
             return kind == "spread_parameter"
         if ext == ".rb":
-            return kind in ("hash_splat_parameter", "hash_splat_nil", "block_parameter", "forward_parameter")
+            return kind in (
+                "hash_splat_parameter",
+                "hash_splat_nil",
+                "block_parameter",
+                "forward_parameter",
+            )
         if ext in C_EXTS + CPP_EXTS:
             if kind in ("variadic_parameter", "...", "variadic_parameter_declaration"):
                 return True
+
             # A GNU named variadic macro parameter (`args...`): the name,
             # then the `...` in an ERROR node of its own.
             def ellipsis(node) -> bool:
-                return node is not None and node.type == "ERROR" and self.parser.node_text(node).strip() == "..."
+                return (
+                    node is not None
+                    and node.type == "ERROR"
+                    and self.parser.node_text(node).strip() == "..."
+                )
 
-            return ellipsis(param_node) or (kind == "identifier" and ellipsis(param_node.next_sibling))
+            return ellipsis(param_node) or (
+                kind == "identifier" and ellipsis(param_node.next_sibling)
+            )
         return False
 
     def _stays_first(self, param_node) -> bool:
@@ -7851,8 +9216,14 @@ class Applier:
             data = f"def _({parameter})\nend\n".encode("utf-8")
             root = self.parser.parse(data).root_node
             method = root.named_children[0] if root.named_children else None
-            params = method.child_by_field_name("parameters") if method is not None else None
-            new = [c for c in params.named_children if "comment" not in c.type] if params is not None else []
+            params = (
+                method.child_by_field_name("parameters") if method is not None else None
+            )
+            new = (
+                [c for c in params.named_children if "comment" not in c.type]
+                if params is not None
+                else []
+            )
             if len(new) == 1 and first_syntax_error(root) is None:
                 rank = self._ruby_parameter_ranks(new)[0]
                 # A required parameter goes as late as Ruby takes one.
@@ -7900,11 +9271,19 @@ class Applier:
         `int, int b...`), and in a template, where `T a...` may be a
         parameter pack (`Ts... xs` is one anywhere).
         """
-        if self.parser.ext not in CPP_EXTS or not existing or existing[-1].type != "variadic_parameter_declaration":
+        if (
+            self.parser.ext not in CPP_EXTS
+            or not existing
+            or existing[-1].type != "variadic_parameter_declaration"
+        ):
             return None
         last = existing[-1]
         declarator = last.child_by_field_name("declarator")
-        if declarator is None or declarator.type != "variadic_declarator" or declarator.named_children:
+        if (
+            declarator is None
+            or declarator.type != "variadic_declarator"
+            or declarator.named_children
+        ):
             return None
         node = params.parent
         while node is not None:
@@ -7942,9 +9321,15 @@ class Applier:
         if self._is_bare_arrow_parameter(params):
             # `x => ...` without its one parameter is `() => ...`.
             if self.parser.node_text(params) != parameter_name:
-                raise ApplierError(f"Parameter '{parameter_name}' not found in '{target}'")
+                raise ApplierError(
+                    f"Parameter '{parameter_name}' not found in '{target}'"
+                )
             source_bytes = self.parser.source_bytes
-            self._write_bytes(source_bytes[: params.start_byte] + b"()" + source_bytes[params.end_byte :])
+            self._write_bytes(
+                source_bytes[: params.start_byte]
+                + b"()"
+                + source_bytes[params.end_byte :]
+            )
             return "Update successful"
         existing = self._parameter_entries(params)
 
@@ -7957,7 +9342,9 @@ class Applier:
             raise ApplierError(f"Parameter '{parameter_name}' not found in '{target}'")
 
         pattern = self._parameter_pattern(existing[idx])
-        if pattern is not None and [self.parser.node_text(n) for n in self._bound_names(pattern)] != [parameter_name]:
+        if pattern is not None and [
+            self.parser.node_text(n) for n in self._bound_names(pattern)
+        ] != [parameter_name]:
             # One name of a destructured parameter that binds others.
             self._remove_bound_name(pattern, parameter_name)
             return "Update successful"
@@ -7967,18 +9354,26 @@ class Applier:
             self._remove_grouped_name(existing[idx], names.index(parameter_name))
             return "Update successful"
 
-        if self._is_args(existing[idx]) and not all(self._is_kwargs(p) for p in existing[idx + 1 :]):
+        if self._is_args(existing[idx]) and not all(
+            self._is_kwargs(p) for p in existing[idx + 1 :]
+        ):
             # The parameters after `*args` but a `**kwargs` are keyword-only:
             # a bare `*` takes its place to keep them so.
             source_bytes = self.parser.source_bytes
             args = existing[idx]
-            self._write_bytes(source_bytes[: args.start_byte] + b"*" + source_bytes[args.end_byte :])
+            self._write_bytes(
+                source_bytes[: args.start_byte] + b"*" + source_bytes[args.end_byte :]
+            )
             return "Update successful"
 
         if params.children[0].type == "(" and params.children[-1].type == ")":
             first, count = self._marker_span(existing, idx)
             left = existing[:first] + existing[first + count :]
-            if self.parser.ext in C_EXTS and left and all(p.type == "variadic_parameter" for p in left):
+            if (
+                self.parser.ext in C_EXTS
+                and left
+                and all(p.type == "variadic_parameter" for p in left)
+            ):
                 raise ApplierError(
                     f"Removing '{parameter_name}' would leave only `...` in '{target}', and C needs a named "
                     "parameter before `...` (before C23; C++ allows `f(...)`). Keep another parameter before "
@@ -8014,7 +9409,11 @@ class Applier:
         if self.parser.ext != ".py":
             return idx, 1
         rest = existing[idx + 1 :]
-        if idx > 0 and existing[idx - 1].type == "keyword_separator" and all(self._is_kwargs(p) for p in rest):
+        if (
+            idx > 0
+            and existing[idx - 1].type == "keyword_separator"
+            and all(self._is_kwargs(p) for p in rest)
+        ):
             return idx - 1, 2
         if idx == 0 and rest and rest[0].type == "positional_separator":
             return 0, 2
@@ -8078,21 +9477,38 @@ class Applier:
         ):
             end = declaration
             after = declaration.next_sibling
-            if after is not None and after.type == "," and after.start_point[0] == own.start_point[0]:
+            if (
+                after is not None
+                and after.type == ","
+                and after.start_point[0] == own.start_point[0]
+            ):
                 end = after
             line_end = src.find(b"\n", end.end_byte)
             line_end = len(src) if line_end < 0 else line_end
             comment, comment_row = self._trailing_comment(end)
-            if comment_row == end.end_point[0] and (comment or not src[end.end_byte : line_end].strip()):
+            if comment_row == end.end_point[0] and (
+                comment or not src[end.end_byte : line_end].strip()
+            ):
                 prev_end = src.find(b"\n", prev.end_byte)
                 moved = src[own.end_byte : declaration.end_byte]
-                self._write_bytes(src[: prev.end_byte] + moved + src[prev.end_byte : prev_end] + src[line_end:])
+                self._write_bytes(
+                    src[: prev.end_byte]
+                    + moved
+                    + src[prev.end_byte : prev_end]
+                    + src[line_end:]
+                )
                 return
         comma = next(
-            (c for c in declaration.children if c.type == "," and prev.end_byte <= c.start_byte < own.start_byte), None
+            (
+                c
+                for c in declaration.children
+                if c.type == "," and prev.end_byte <= c.start_byte < own.start_byte
+            ),
+            None,
         )
         if comma is not None and any(
-            "comment" in c.type and comma.end_byte <= c.start_byte < own.start_byte for c in declaration.children
+            "comment" in c.type and comma.end_byte <= c.start_byte < own.start_byte
+            for c in declaration.children
         ):
             # Comments after the comma stay, the type joining the name before.
             kind_text = src[own.end_byte : declaration.end_byte]
@@ -8100,7 +9516,10 @@ class Applier:
                 # `a, /* x */ b int` gives `a /* x */ int`.
                 comments = src[comma.end_byte : own.start_byte]
                 self._write_bytes(
-                    src[: comma.start_byte] + comments + kind_text.lstrip() + src[declaration.end_byte :]
+                    src[: comma.start_byte]
+                    + comments
+                    + kind_text.lstrip()
+                    + src[declaration.end_byte :]
                 )
                 return
             # `a, // x` over `b int)` gives `a int, // x` over `)`: the comma
@@ -8115,11 +9534,20 @@ class Applier:
             between = src[prev.end_byte : own.start_byte]
             if src[rest : rest + 1] == b")":
                 params = declaration.parent
-                opener = src[src.rfind(b"\n", 0, params.start_byte) + 1 : params.start_byte]
-                between = between.rstrip(b" \t") + opener[: len(opener) - len(opener.lstrip(b" \t"))]
+                opener = src[
+                    src.rfind(b"\n", 0, params.start_byte) + 1 : params.start_byte
+                ]
+                between = (
+                    between.rstrip(b" \t")
+                    + opener[: len(opener) - len(opener.lstrip(b" \t"))]
+                )
             self._write_bytes(src[: prev.end_byte] + kind_text + between + src[rest:])
             return
-        start = comma.start_byte if comma is not None and comma.start_point[0] == prev.end_point[0] else prev.end_byte
+        start = (
+            comma.start_byte
+            if comma is not None and comma.start_point[0] == prev.end_point[0]
+            else prev.end_byte
+        )
         self._write_bytes(src[:start] + src[own.end_byte :])
 
     def _comment_prefixes(self) -> tuple[str, ...]:
@@ -8127,7 +9555,16 @@ class Applier:
             return ("#",)
         if self.parser.ext in (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"):
             return ("//",)
-        if self.parser.ext in (".c", ".h", ".cpp", ".cc", ".cxx", ".hpp", ".hxx", ".hh"):
+        if self.parser.ext in (
+            ".c",
+            ".h",
+            ".cpp",
+            ".cc",
+            ".cxx",
+            ".hpp",
+            ".hxx",
+            ".hh",
+        ):
             return ("//",)
         if self.parser.ext == ".go":
             return ("//",)
@@ -8164,7 +9601,11 @@ class Applier:
         existing = self._find_leading_comment_range(insert_line)
         if existing is not None:
             first, stop = existing
-            where = f"line {first + 1}" if stop - first == 1 else f"lines {first + 1}-{stop}"
+            where = (
+                f"line {first + 1}"
+                if stop - first == 1
+                else f"lines {first + 1}-{stop}"
+            )
             # Show the lines: they may be tool directives
             # (// eslint-disable-next-line, //go:noinline) that a replace
             # must carry over.
@@ -8175,7 +9616,11 @@ class Applier:
                 "lines you want to keep (e.g. lint or compiler directives), or "
                 "op='remove' first"
             )
-        target_indent = self._get_indent(self.lines[insert_line]) if insert_line < len(self.lines) else ""
+        target_indent = (
+            self._get_indent(self.lines[insert_line])
+            if insert_line < len(self.lines)
+            else ""
+        )
         comment_lines = self._reindent(_content_lines(comment), target_indent)
         self.lines = self.lines[:insert_line] + comment_lines + self.lines[insert_line:]
         return self._save()
@@ -8220,12 +9665,18 @@ class Applier:
             raise ApplierError(f"Target '{target}' not found in {self.filepath}")
 
         start_line = node.start_point[0]
-        target_indent = self._get_indent(self.lines[start_line]) if start_line < len(self.lines) else ""
+        target_indent = (
+            self._get_indent(self.lines[start_line])
+            if start_line < len(self.lines)
+            else ""
+        )
         comment_lines = self._reindent(_content_lines(new_comment), target_indent)
 
         comment_range = self._find_leading_comment_range(start_line)
         if comment_range is None:
-            self.lines = self.lines[:start_line] + comment_lines + self.lines[start_line:]
+            self.lines = (
+                self.lines[:start_line] + comment_lines + self.lines[start_line:]
+            )
         else:
             first, stop = comment_range
             self.lines = self.lines[:first] + comment_lines + self.lines[stop:]
@@ -8361,7 +9812,11 @@ class Applier:
         if first is not None and self._is_docstring_node(first):
             string = first.named_children[0]
             src = self.parser.source_bytes
-            self._write_bytes(src[: string.start_byte] + new_docstring.encode("utf-8") + src[string.end_byte :])
+            self._write_bytes(
+                src[: string.start_byte]
+                + new_docstring.encode("utf-8")
+                + src[string.end_byte :]
+            )
             return "Update successful (docstring replaced)"
 
         doc = _content_lines(new_docstring)
@@ -8378,7 +9833,11 @@ class Applier:
             and (first is None or c.end_byte <= first.start_byte)
         ]
         if first is None:
-            row = self._last_row(comments[-1]) + 1 if comments else min(directives, len(self.lines))
+            row = (
+                self._last_row(comments[-1]) + 1
+                if comments
+                else min(directives, len(self.lines))
+            )
             above = [""] if comments else []
             self.lines = self.lines[:row] + above + doc + self.lines[row:]
             return self._save() + " (docstring inserted)"
@@ -8407,7 +9866,7 @@ class Applier:
         if not (isinstance(value, ast.Constant) and isinstance(value.value, str)):
             raise ApplierError(
                 "new_docstring is not a Python string literal: write it with its quotes, "
-                "as in '\"\"\"Summary.\"\"\"'."
+                'as in \'"""Summary."""\'.'
             )
 
     def find_references(self, target: str) -> str:
@@ -8484,7 +9943,10 @@ class Applier:
             node = self.parser.find_node_by_name(target)
             if not node and self.parser.ext in (".yml", ".yaml"):
                 # A key written with no value (`key:`) reads as no text.
-                if self.parser.find_yaml_pair(self.parser.tree.root_node, target) is not None:
+                if (
+                    self.parser.find_yaml_pair(self.parser.tree.root_node, target)
+                    is not None
+                ):
                     return ""
             if not node:
                 raise ApplierError(f"Target '{target}' not found in {self.filepath}")
@@ -8559,7 +10021,9 @@ class Applier:
 
         ext = self.parser.ext
         if ext in (".json", ".yml", ".yaml", ".toml"):
-            raise ApplierError(f"read_symbol(depth='interface') is not supported for {ext}")
+            raise ApplierError(
+                f"read_symbol(depth='interface') is not supported for {ext}"
+            )
 
         func_types = self._interface_func_types()
 
@@ -8608,10 +10072,10 @@ class Applier:
         head = first.start_byte
         base = self._get_indent(self.lines[first.start_point[0]])
         if ext in (".py", ".rb"):
-            header = source[head:body.start_byte].decode("utf-8").rstrip()
+            header = source[head : body.start_byte].decode("utf-8").rstrip()
         else:
             # Brace-delimited: body node starts with {, include it in header
-            header = source[head:body.start_byte + 1].decode("utf-8").rstrip()
+            header = source[head : body.start_byte + 1].decode("utf-8").rstrip()
 
         parts = [self._interface_line(head, header, base, base)]
 
@@ -8621,7 +10085,7 @@ class Applier:
 
         # Closing token
         if ext in (".rb",):
-            tail = source[body.end_byte:node.end_byte].decode("utf-8").strip()
+            tail = source[body.end_byte : node.end_byte].decode("utf-8").strip()
             if tail:
                 tail_start = node.end_byte - len(tail.encode("utf-8"))
                 parts.append(self._interface_line(tail_start, tail, base, base))
@@ -8642,7 +10106,11 @@ class Applier:
         if ext == ".py":
             return {"function_definition", "decorated_definition"}
         if ext in _JS_EXTS:
-            return {"function_declaration", "generator_function_declaration", "method_definition"}
+            return {
+                "function_declaration",
+                "generator_function_declaration",
+                "method_definition",
+            }
         if ext in (".c", ".h", ".cpp", ".cc", ".cxx", ".hpp", ".hxx", ".hh"):
             return {"function_definition"}
         if ext in (".rb",):
@@ -8658,7 +10126,11 @@ class Applier:
         """The method that a Ruby `call` node takes as its one argument
         (`private def m`, `private_class_method def self.f`), or None."""
         arguments = call.child_by_field_name("arguments")
-        methods = [c for c in arguments.named_children if "comment" not in c.type] if arguments is not None else []
+        methods = (
+            [c for c in arguments.named_children if "comment" not in c.type]
+            if arguments is not None
+            else []
+        )
         if len(methods) != 1 or methods[0].type not in ("method", "singleton_method"):
             return None
         return methods[0]
@@ -8692,8 +10164,13 @@ class Applier:
         c_body = c_inner.child_by_field_name("body")
         if c_body is None:
             for cc in c_inner.children:
-                if cc.type in ("block", "statement_block", "compound_statement",
-                              "body_statement", "constructor_body"):
+                if cc.type in (
+                    "block",
+                    "statement_block",
+                    "compound_statement",
+                    "body_statement",
+                    "constructor_body",
+                ):
                     c_body = cc
                     break
 
@@ -8708,10 +10185,16 @@ class Applier:
         else:
             sig_end = self._signature_end(c_inner, c_body)
 
-        sig = self.parser.source_bytes[child.start_byte:sig_end].decode("utf-8").rstrip()
+        sig = (
+            self.parser.source_bytes[child.start_byte : sig_end]
+            .decode("utf-8")
+            .rstrip()
+        )
         return sig + " ..."
 
-    def _collect_interface_members(self, container, func_types, parts, base: str, indent: str):
+    def _collect_interface_members(
+        self, container, func_types, parts, base: str, indent: str
+    ):
         """Walk a class body, appending signatures for methods and full text
         for fields, at their indentation relative to the class (see
         _interface_line; `indent` for a member that follows other code on
@@ -8725,28 +10208,52 @@ class Applier:
             sig = self._extract_method_sig(child, func_types)
             if sig is not None:
                 parts.append(self._interface_line(child.start_byte, sig, base, indent))
-            elif child.type in ("enum_body_declarations", "class_body", "interface_body"):
+            elif child.type in (
+                "enum_body_declarations",
+                "class_body",
+                "interface_body",
+            ):
                 semi, prev = child.child(0), child.prev_sibling
-                if child.type == "enum_body_declarations" and semi.type == ";" and not prev.is_named:
+                if (
+                    child.type == "enum_body_declarations"
+                    and semi.type == ";"
+                    and not prev.is_named
+                ):
                     # A Java enum's `;` that no constant or comment before it
                     # shows (_member_text): after a trailing comma, or with
                     # no constants before it.
-                    if prev.type == "," and self._same_line(prev.end_byte, semi.start_byte) and parts:
+                    if (
+                        prev.type == ","
+                        and self._same_line(prev.end_byte, semi.start_byte)
+                        and parts
+                    ):
                         parts[-1] += ";"
                     else:
-                        parts.append(self._interface_line(semi.start_byte, ";", base, indent))
+                        parts.append(
+                            self._interface_line(semi.start_byte, ";", base, indent)
+                        )
                 self._collect_interface_members(child, func_types, parts, base, indent)
             elif child.type == "singleton_class":
                 # Ruby's `class << self`, a block of the class's own methods:
                 # its header, their signatures and its `end`.
                 body, end = child.child_by_field_name("body"), child.children[-1]
                 header_end = body.start_byte if body is not None else end.start_byte
-                header = self.parser.source_bytes[child.start_byte : header_end].decode("utf-8").rstrip()
-                parts.append(self._interface_line(child.start_byte, header, base, indent))
+                header = (
+                    self.parser.source_bytes[child.start_byte : header_end]
+                    .decode("utf-8")
+                    .rstrip()
+                )
+                parts.append(
+                    self._interface_line(child.start_byte, header, base, indent)
+                )
                 if body is not None:
-                    self._collect_interface_members(body, func_types, parts, base, indent)
+                    self._collect_interface_members(
+                        body, func_types, parts, base, indent
+                    )
                 if end.type == "end":
-                    parts.append(self._interface_line(end.start_byte, "end", base, indent))
+                    parts.append(
+                        self._interface_line(end.start_byte, "end", base, indent)
+                    )
             else:
                 text = self._member_text(child)
                 if child.type == "access_specifier":
@@ -8777,7 +10284,9 @@ class Applier:
             end = after.end_byte
         return src[member.start_byte : end].decode("utf-8")
 
-    def _interface_line(self, start_byte: int, text: str, base: str, indent: str) -> str:
+    def _interface_line(
+        self, start_byte: int, text: str, base: str, indent: str
+    ) -> str:
         """
         `text`, source that starts at start_byte (a class's header, a member
         or its signature, the closing brace), as read_symbol(depth="interface")
@@ -8790,14 +10299,18 @@ class Applier:
         src = self.parser.source_bytes
         prefix = src[src.rfind(b"\n", 0, start_byte) + 1 : start_byte].decode("utf-8")
         lines = ((prefix if not prefix.strip() else indent) + text).split("\n")
-        return "\n".join(line[len(base):] if line.startswith(base) else line for line in lines)
+        return "\n".join(
+            line[len(base) :] if line.startswith(base) else line for line in lines
+        )
 
     def _read_interface_go(self, node, inner) -> str:
         """Go-specific: struct/interface definition + all receiver method signatures."""
         # The type as read_symbol shows it: with its `type` when that declares
         # only it, a type in a `type (...)` group alone.
         first, last = self._symbol_unit(node)
-        parts = [self.parser.source_bytes[first.start_byte : last.end_byte].decode("utf-8")]
+        parts = [
+            self.parser.source_bytes[first.start_byte : last.end_byte].decode("utf-8")
+        ]
         name_node = inner.child_by_field_name("name")
         if name_node is None:
             return parts[0]
@@ -8819,7 +10332,11 @@ class Applier:
                     if fc == m_body:
                         break
                     sig_end = fc.end_byte
-                sig = self.parser.source_bytes[child.start_byte:sig_end].decode("utf-8").rstrip()
+                sig = (
+                    self.parser.source_bytes[child.start_byte : sig_end]
+                    .decode("utf-8")
+                    .rstrip()
+                )
                 parts.append(sig + " ...")
             else:
                 parts.append(self.parser.node_text(child))
@@ -8867,7 +10384,9 @@ class Applier:
             node, define = guard
             endif = node.children[-1]
             inside = [
-                c for c in node.named_children if c.start_byte >= define.start_byte and c.end_byte <= endif.start_byte
+                c
+                for c in node.named_children
+                if c.start_byte >= define.start_byte and c.end_byte <= endif.start_byte
             ]
             row = endif.start_point[0]
             before = self.lines[:row]
@@ -8876,8 +10395,14 @@ class Applier:
                 before.pop()
                 blank += 1
             code = [c for c in inside if c.start_byte > define.start_byte]
-            gap = self._gap_after(node, code[-1], content_lines, define) if code else self._sibling_gap(node, define, content_lines)
-            self.lines = before + [""] * gap + content_lines + [""] * blank + self.lines[row:]
+            gap = (
+                self._gap_after(node, code[-1], content_lines, define)
+                if code
+                else self._sibling_gap(node, define, content_lines)
+            )
+            self.lines = (
+                before + [""] * gap + content_lines + [""] * blank + self.lines[row:]
+            )
             return self._save()
         if position == "bottom":
             while self.lines and not self.lines[-1].strip():
@@ -8897,9 +10422,18 @@ class Applier:
         while blank < len(after) and not after[blank].strip():
             blank += 1
         rest = after[blank:]
-        following = next((c for c in root.named_children if c.start_point[0] >= at and "comment" not in c.type), None)
+        following = next(
+            (
+                c
+                for c in root.named_children
+                if c.start_point[0] >= at and "comment" not in c.type
+            ),
+            None,
+        )
         gap_above = self._sibling_gap(root, None, content_lines) if before else 0
-        gap_below = max(blank, self._sibling_gap(root, content_lines, following)) if rest else 0
+        gap_below = (
+            max(blank, self._sibling_gap(root, content_lines, following)) if rest else 0
+        )
         self.lines = before + [""] * gap_above + content_lines + [""] * gap_below + rest
         return self._save()
 
@@ -8939,11 +10473,17 @@ class Applier:
                 continue
             preamble = (
                 self._is_import(child)
-                or child.type in ("package_clause", "package_declaration", "hash_bang_line")
+                or child.type
+                in ("package_clause", "package_declaration", "hash_bang_line")
                 or self._pragma_once(child)
                 or (guard is not None and child == guard[1])
             )
-            if not preamble and prologue and ext in (".py",) + _JS_EXTS and self._string_statement(child):
+            if (
+                not preamble
+                and prologue
+                and ext in (".py",) + _JS_EXTS
+                and self._string_statement(child)
+            ):
                 preamble = True
                 prologue = ext != ".py"
             elif child.type != "hash_bang_line":
@@ -8966,9 +10506,16 @@ class Applier:
             if not seen and attached:
                 # The file's header: its first block of comments.
                 keep = 1
-                while keep < attached and pending[keep].start_point[0] <= self._last_row(pending[keep - 1]) + 1:
+                while (
+                    keep < attached
+                    and pending[keep].start_point[0]
+                    <= self._last_row(pending[keep - 1]) + 1
+                ):
                     keep += 1
-            keep = max([keep] + [i + 1 for i, c in enumerate(pending) if self._directive_comment(c)])
+            keep = max(
+                [keep]
+                + [i + 1 for i, c in enumerate(pending) if self._directive_comment(c)]
+            )
         if keep:
             last = max(last, self._last_row(pending[keep - 1]))
         return last + 1
@@ -8982,18 +10529,30 @@ class Applier:
         """
         if self.parser.ext not in C_EXTS + CPP_EXTS:
             return None
-        code = [c for c in self.parser.tree.root_node.named_children if "comment" not in c.type]
-        if len(code) != 1 or code[0].type != "preproc_ifdef" or code[0].children[0].type != "#ifndef":
+        code = [
+            c
+            for c in self.parser.tree.root_node.named_children
+            if "comment" not in c.type
+        ]
+        if (
+            len(code) != 1
+            or code[0].type != "preproc_ifdef"
+            or code[0].children[0].type != "#ifndef"
+        ):
             return None
         guard = code[0]
         name = guard.child_by_field_name("name")
-        define = next((c for c in guard.named_children if c != name and "comment" not in c.type), None)
+        define = next(
+            (c for c in guard.named_children if c != name and "comment" not in c.type),
+            None,
+        )
         if (
             name is None
             or define is None
             or define.type != "preproc_def"
             or define.child_by_field_name("value") is not None
-            or self.parser.node_text(define.child_by_field_name("name")) != self.parser.node_text(name)
+            or self.parser.node_text(define.child_by_field_name("name"))
+            != self.parser.node_text(name)
         ):
             return None
         return guard, define
@@ -9009,9 +10568,11 @@ class Applier:
             return nodes
         node, define = guard
         inside = [c for c in node.named_children if c.start_byte >= define.start_byte]
-        return [c for c in nodes if c.end_byte <= node.start_byte] + inside + [
-            c for c in nodes if c.start_byte >= node.end_byte
-        ]
+        return (
+            [c for c in nodes if c.end_byte <= node.start_byte]
+            + inside
+            + [c for c in nodes if c.start_byte >= node.end_byte]
+        )
 
     def _is_import(self, node) -> bool:
         """Whether a top-level node is an import (_import_node_types): a
@@ -9025,7 +10586,11 @@ class Applier:
             return True
         if ext in _JS_EXTS:
             return self._is_js_require(node)
-        return ext in C_EXTS + CPP_EXTS and node.type in _PREPROC_CONDITIONALS and self._include_block(node)
+        return (
+            ext in C_EXTS + CPP_EXTS
+            and node.type in _PREPROC_CONDITIONALS
+            and self._include_block(node)
+        )
 
     def _is_js_require(self, node) -> bool:
         """Whether a JS/TS statement only loads modules with CommonJS
@@ -9038,8 +10603,15 @@ class Applier:
                 value = value.child_by_field_name("object")
             if value is None or value.type != "call_expression":
                 return False
-            function, arguments = value.child_by_field_name("function"), value.child_by_field_name("arguments")
-            strings = [c for c in arguments.named_children if "comment" not in c.type] if arguments is not None else []
+            function, arguments = (
+                value.child_by_field_name("function"),
+                value.child_by_field_name("arguments"),
+            )
+            strings = (
+                [c for c in arguments.named_children if "comment" not in c.type]
+                if arguments is not None
+                else []
+            )
             return (
                 function is not None
                 and self.parser.node_text(function) == "require"
@@ -9051,14 +10623,23 @@ class Applier:
             return len(node.named_children) == 1 and required(node.named_children[0])
         if node.type not in ("lexical_declaration", "variable_declaration"):
             return False
-        declarators = [c for c in node.named_children if c.type == "variable_declarator"]
-        return bool(declarators) and all(required(d.child_by_field_name("value")) for d in declarators)
+        declarators = [
+            c for c in node.named_children if c.type == "variable_declarator"
+        ]
+        return bool(declarators) and all(
+            required(d.child_by_field_name("value")) for d in declarators
+        )
 
     def _include_block(self, node) -> bool:
         """Whether a C/C++ preprocessor conditional holds includes and
         nothing but them, other directives and comments, in all of its
         branches (`#ifdef _WIN32` / `#include <windows.h>` / `#endif`)."""
-        directives = ("preproc_include", "preproc_def", "preproc_function_def", "preproc_call") + _PREPROC_CONDITIONALS
+        directives = (
+            "preproc_include",
+            "preproc_def",
+            "preproc_function_def",
+            "preproc_call",
+        ) + _PREPROC_CONDITIONALS
         found = False
         stack = [node]
         while stack:
@@ -9080,7 +10661,10 @@ class Applier:
         """Whether a node is a C/C++ `#pragma once`."""
         if node.type != "preproc_call":
             return False
-        directive, argument = node.child_by_field_name("directive"), node.child_by_field_name("argument")
+        directive, argument = (
+            node.child_by_field_name("directive"),
+            node.child_by_field_name("argument"),
+        )
         return (
             directive is not None
             and self.parser.node_text(directive) == "#pragma"
@@ -9092,7 +10676,9 @@ class Applier:
     def _string_statement(node) -> bool:
         """Whether a node is a statement that is only a string: a Python
         docstring, a JS/TS directive such as 'use strict'."""
-        return node.type == "expression_statement" and [c.type for c in node.named_children] == ["string"]
+        return node.type == "expression_statement" and [
+            c.type for c in node.named_children
+        ] == ["string"]
 
     def _directive_comment(self, node) -> bool:
         """Whether a comment is a JS/TS directive that must come before the
@@ -9101,13 +10687,29 @@ class Applier:
         `/** @jsx h */`)."""
         if self.parser.ext not in _JS_EXTS:
             return False
-        return bool(re.match(r"///|(//|/\*)\*?\s*@(ts-|flow\b|jsx)", self.parser.node_text(node)))
+        return bool(
+            re.match(
+                r"///|(//|/\*)\*?\s*@(ts-|flow\b|jsx)", self.parser.node_text(node)
+            )
+        )
 
     def _supports_block_comments(self) -> bool:
         """Languages that support C-style /* ... */ block comments."""
         return self.parser.ext in (
-            ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
-            ".c", ".h", ".cpp", ".cc", ".cxx", ".hpp", ".hxx", ".hh",
+            ".js",
+            ".jsx",
+            ".ts",
+            ".tsx",
+            ".mjs",
+            ".cjs",
+            ".c",
+            ".h",
+            ".cpp",
+            ".cc",
+            ".cxx",
+            ".hpp",
+            ".hxx",
+            ".hh",
             ".go",
             ".java",
         )
@@ -9140,7 +10742,11 @@ class Applier:
         # A comment indented deeper than the symbol is inside the code above
         # it (`    # end of f` under the last line of f's body, a comment in
         # a YAML mapping above the next top-level key), not on the symbol.
-        indent = self._get_indent(self.lines[start_line]) if start_line < len(self.lines) else ""
+        indent = (
+            self._get_indent(self.lines[start_line])
+            if start_line < len(self.lines)
+            else ""
+        )
         i = start_line - 1
         in_block = False
         block_end = i  # line of the `*/` that opened in_block
@@ -9174,15 +10780,23 @@ class Applier:
             if self.parser.ext == ".rb" and line.startswith("=end"):
                 # The end of a Ruby embedded document (`=begin` ... `=end`,
                 # both at column 0), which is one comment.
-                node = self.parser.tree.root_node.descendant_for_point_range((i, 0), (i, 0))
-                if node is None or not self._is_embedded_document(node) or node.end_point[0] != i:
+                node = self.parser.tree.root_node.descendant_for_point_range(
+                    (i, 0), (i, 0)
+                )
+                if (
+                    node is None
+                    or not self._is_embedded_document(node)
+                    or node.end_point[0] != i
+                ):
                     break
                 i = node.start_point[0] - 1
                 continue
 
             # Line comment (#, //, etc.)
             if any(stripped.startswith(p) for p in prefixes):
-                if not self._comment_starts_line(i) or self._indented_deeper(line, indent):
+                if not self._comment_starts_line(i) or self._indented_deeper(
+                    line, indent
+                ):
                     # A `#` or `//` line inside a multi-line string,
                     # template literal or YAML block scalar is text, and
                     # one indented deeper is in the code above.
@@ -9199,7 +10813,9 @@ class Applier:
                     and stripped.endswith("*/")
                     and stripped.find("*/", 2) == len(stripped) - 2
                 ):
-                    if not self._comment_starts_line(i) or self._indented_deeper(line, indent):
+                    if not self._comment_starts_line(i) or self._indented_deeper(
+                        line, indent
+                    ):
                         break
                     i -= 1
                     continue
@@ -9237,7 +10853,9 @@ class Applier:
         """
         line = self.lines[row]
         column = len(line[: len(line) - len(line.lstrip())].encode("utf-8"))
-        node = self.parser.tree.root_node.descendant_for_point_range((row, column), (row, column))
+        node = self.parser.tree.root_node.descendant_for_point_range(
+            (row, column), (row, column)
+        )
         return node is not None and "comment" in node.type
 
     def _indented_deeper(self, line: str, indent: str) -> bool:
@@ -9339,27 +10957,48 @@ class Applier:
                         if name_node:
                             name = self.parser.node_text(name_node)
                             kind = "type"
-                            for inner in spec.named_children if spec.type == "type_spec" else []:
+                            for inner in (
+                                spec.named_children if spec.type == "type_spec" else []
+                            ):
                                 if inner.type == "struct_type":
                                     kind = "struct"
                                     break
                                 if inner.type == "interface_type":
                                     kind = "interface"
                                     break
-                            types_by_name[name] = {"kind": kind, "line": spec.start_point[0] + 1}
+                            types_by_name[name] = {
+                                "kind": kind,
+                                "line": spec.start_point[0] + 1,
+                            }
             elif child.type in ("var_declaration", "const_declaration"):
                 kind = "variable" if child.type == "var_declaration" else "constant"
-                specs = [c for c in child.named_children if c.type in ("var_spec", "const_spec")]
+                specs = [
+                    c
+                    for c in child.named_children
+                    if c.type in ("var_spec", "const_spec")
+                ]
                 for group in child.named_children:
                     if group.type in ("var_spec_list", "const_spec_list"):
-                        specs += [c for c in group.named_children if c.type in ("var_spec", "const_spec")]
+                        specs += [
+                            c
+                            for c in group.named_children
+                            if c.type in ("var_spec", "const_spec")
+                        ]
                 for spec in specs:
                     for name_node in self.parser.declared_names(spec):
-                        values.append((kind, self.parser.node_text(name_node), spec.start_point[0] + 1))
+                        values.append(
+                            (
+                                kind,
+                                self.parser.node_text(name_node),
+                                spec.start_point[0] + 1,
+                            )
+                        )
             elif child.type == "function_declaration":
                 name_node = child.child_by_field_name("name")
                 if name_node:
-                    top_level_funcs.append((self.parser.node_text(name_node), child.start_point[0] + 1))
+                    top_level_funcs.append(
+                        (self.parser.node_text(name_node), child.start_point[0] + 1)
+                    )
             elif child.type == "method_declaration":
                 name_node = child.child_by_field_name("name")
                 recv_node = child.child_by_field_name("receiver")
@@ -9386,7 +11025,9 @@ class Applier:
         for recv, methods in methods_by_receiver.items():
             if recv not in types_by_name:
                 for mname, mline in methods:
-                    lines_out.append(f"method {recv}.{mname} (line {mline}) [external receiver]")
+                    lines_out.append(
+                        f"method {recv}.{mname} (line {mline}) [external receiver]"
+                    )
 
         if not lines_out:
             return "(no top-level symbols found)"

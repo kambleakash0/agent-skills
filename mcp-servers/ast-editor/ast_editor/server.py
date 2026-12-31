@@ -1,6 +1,7 @@
 import logging
 import os
-from importlib.metadata import PackageNotFoundError, version as _pkg_version
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _pkg_version
 from typing import Annotated
 
 from mcp.server import MCPServer
@@ -23,7 +24,7 @@ _INSTRUCTIONS = (
     "(Class.method, overloads as A.m(int)), read_symbol to read one symbol "
     "(replace_function takes its text back as is), find_references before "
     "a rename. Config targets are key paths from the top level "
-    "(project.version); quote a key with dots (\"editor.fontSize\").\n\n"
+    '(project.version); quote a key with dots ("editor.fontSize").\n\n'
     "Use the narrowest tool: replace_in_body, insert_in_body or "
     "delete_in_body for a few lines, not replace_function or "
     "replace_function_body; add_parameter or remove_parameter for one "
@@ -51,9 +52,15 @@ mcp = MCPServer(
 # open-world; additive tools only insert code (the file is rewritten, keeping
 # its line endings), destructive ones can also overwrite or delete existing
 # text.
-_READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False)
-_ADDITIVE = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False)
-_DESTRUCTIVE = ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=False)
+_READ_ONLY = ToolAnnotations(
+    read_only_hint=True, destructive_hint=False, open_world_hint=False
+)
+_ADDITIVE = ToolAnnotations(
+    read_only_hint=False, destructive_hint=False, open_world_hint=False
+)
+_DESTRUCTIVE = ToolAnnotations(
+    read_only_hint=False, destructive_hint=True, open_world_hint=False
+)
 
 # Parameter types shared by several tools; the descriptions become part of
 # each tool's inputSchema.
@@ -206,6 +213,7 @@ def replace_function_body(
         logger.exception("replace_function_body crashed")
         return f"Internal error in replace_function_body: {type(e).__name__}: {e}"
 
+
 @mcp.tool(annotations=_DESTRUCTIVE)
 def replace_in_body(
     file_path: FilePath,
@@ -350,7 +358,9 @@ def insert_in_body(
             "insert_in_body: target='%s' file='%s' mode=%s",
             target,
             file_path,
-            "at=" + at if at else ("after" if after else ("before" if before else "none")),
+            "at=" + at
+            if at
+            else ("after" if after else ("before" if before else "none")),
         )
         applier = Applier(file_path)
         applier.insert_in_body(
@@ -889,20 +899,8 @@ def list_symbols(file_path: FilePath) -> str:
         return f"Internal error in list_symbols: {type(e).__name__}: {e}"
 
 
-
-
-
-
-
-
-
-
-
-
 @mcp.tool(annotations=_ADDITIVE)
-def add_import_name(
-    file_path: FilePath, module: ImportModule, name: ImportName
-) -> str:
+def add_import_name(file_path: FilePath, module: ImportModule, name: ImportName) -> str:
     """
     Add a name to an existing `from <module> import ...` (Python) or
     `import { ... } from "<module>"` (JS/TS) statement; a name already
@@ -1310,8 +1308,6 @@ def read_imports(file_path: FilePath) -> str:
         return f"Internal error in read_imports: {type(e).__name__}: {e}"
 
 
-
-
 @mcp.tool(annotations=_DESTRUCTIVE)
 def edit_leading_comment(
     file_path: FilePath,
@@ -1378,7 +1374,6 @@ def edit_leading_comment(
         return f"Internal error in edit_leading_comment: {type(e).__name__}: {e}"
 
 
-
 @mcp.tool(annotations=_ADDITIVE)
 def insert_sibling(
     file_path: FilePath,
@@ -1399,10 +1394,7 @@ def insert_sibling(
     ],
     position: Annotated[
         str,
-        Field(
-            description="'before' or 'after' the target; other values are "
-            "refused."
-        ),
+        Field(description="'before' or 'after' the target; other values are refused."),
     ],
 ) -> str:
     """
@@ -1446,7 +1438,6 @@ def insert_sibling(
     except Exception as e:
         logger.exception("insert_sibling crashed")
         return f"Internal error in insert_sibling: {type(e).__name__}: {e}"
-
 
 
 def main():

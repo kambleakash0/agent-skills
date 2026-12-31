@@ -2,18 +2,19 @@ import json
 import os
 import re
 from typing import NamedTuple
-import tree_sitter_python
-import tree_sitter_javascript
-import tree_sitter_typescript
-import tree_sitter_json
-import tree_sitter_yaml
-import tree_sitter_toml
+
 import tree_sitter_c
 import tree_sitter_cpp
-from tree_sitter import Language, Parser, Node
-import tree_sitter_ruby
 import tree_sitter_go
 import tree_sitter_java
+import tree_sitter_javascript
+import tree_sitter_json
+import tree_sitter_python
+import tree_sitter_ruby
+import tree_sitter_toml
+import tree_sitter_typescript
+import tree_sitter_yaml
+from tree_sitter import Language, Node, Parser
 
 C_EXTS = (".c", ".h")
 CPP_EXTS = (".cpp", ".cc", ".cxx", ".hpp", ".hxx", ".hh")
@@ -32,7 +33,12 @@ DEFAULT_EXPORT_KINDS = {
 # Values that make a JS/TS `const`/`let`/`var` a function in all but name
 # (`const f = () => {}`), which list_symbols lists and the tools target as
 # functions; "function" is older grammars' name for function_expression.
-JS_FUNCTION_VALUES = ("arrow_function", "function_expression", "function", "generator_function")
+JS_FUNCTION_VALUES = (
+    "arrow_function",
+    "function_expression",
+    "function",
+    "generator_function",
+)
 
 # The C/C++ tags and TS type-only declarations, which a target names with
 # their keyword in front (`struct stat`, `type User`) when another
@@ -44,7 +50,10 @@ _C_TAG_KEYWORDS = {
     "enum_specifier": "enum",
     "class_specifier": "class",
 }
-_TS_TYPE_KEYWORDS = {"type_alias_declaration": "type", "interface_declaration": "interface"}
+_TS_TYPE_KEYWORDS = {
+    "type_alias_declaration": "type",
+    "interface_declaration": "interface",
+}
 
 # The C++ method qualifiers that tell overloads with the same parameter
 # types apart (`int &get(int);`, `int get(int) const;`), which a target may
@@ -58,7 +67,12 @@ _QUALIFIERS_AT_END = re.compile(r"\)((?:\s*(?:\bconst\b|\bvolatile\b|&&|&))+)\s*
 NAMESPACES = ("namespace_definition", "internal_module", "module")
 
 # The C/C++ class, struct, union and enum nodes.
-C_TYPE_SPECIFIERS = ("class_specifier", "struct_specifier", "union_specifier", "enum_specifier")
+C_TYPE_SPECIFIERS = (
+    "class_specifier",
+    "struct_specifier",
+    "union_specifier",
+    "enum_specifier",
+)
 
 # The C/C++ nodes that name what a declarator declares: a variable, field,
 # function or typedef name, a namespace, a destructor (`~A`) or operator
@@ -145,7 +159,9 @@ def c_parameter_key(text: str) -> str:
       - a class, struct, union or enum without its keyword (`struct S *` is
         `S *`), and a type without `typename`.
     """
-    key = re.sub(r"\b(?:struct|class|union|enum|typename) (?=[\w:])", "", parameter_key(text))
+    key = re.sub(
+        r"\b(?:struct|class|union|enum|typename) (?=[\w:])", "", parameter_key(text)
+    )
     depth, cut = 0, len(key)
     for i, char in enumerate(key):
         if char == "<":
@@ -171,7 +187,9 @@ def c_parameter_key(text: str) -> str:
             base = [sign.strip() or "int"]
     array = re.fullmatch(r"([*&]*)\[[^\]]*\]((?:\[[^\]]*\])*)", declarator)
     if array is not None:
-        declarator = array.group(1) + ("(*)" + array.group(2) if array.group(2) else "*")
+        declarator = array.group(1) + (
+            "(*)" + array.group(2) if array.group(2) else "*"
+        )
     # A qualifier after the last `*` is the parameter's own.
     declarator = re.sub(r"(?<=\*)(?: ?(?:const|volatile))+$", "", declarator)
     if not declarator:
@@ -331,11 +349,17 @@ def _not_utf8_text(raw: bytes) -> str | None:
     nul = raw.find(b"\0")
     if nul == -1:
         return None
-    candidates = [("UTF-32", "utf-32-le"), ("UTF-32", "utf-32-be")] if len(raw) % 4 == 0 else []
+    candidates = (
+        [("UTF-32", "utf-32-le"), ("UTF-32", "utf-32-be")] if len(raw) % 4 == 0 else []
+    )
     # Most code units of source text are ASCII, so at least a quarter of
     # the UTF-16 units have a NUL, nearly all of them in one byte.
     odd, even = raw[1::2].count(0), raw[0::2].count(0)
-    if len(raw) % 2 == 0 and max(odd, even) * 8 >= len(raw) and min(odd, even) * 4 <= max(odd, even):
+    if (
+        len(raw) % 2 == 0
+        and max(odd, even) * 8 >= len(raw)
+        and min(odd, even) * 4 <= max(odd, even)
+    ):
         candidates.append(("UTF-16", "utf-16-le" if odd > even else "utf-16-be"))
     for name, codec in candidates:
         try:
@@ -370,7 +394,9 @@ def first_syntax_error(root: Node) -> Node | None:
 
 
 # A JSON string, or the `+` of a number's exponent (6.02E+23).
-_JSON_STRING_OR_EXPONENT_PLUS = re.compile(rb'"(?:[^"\\\n]|\\.)*"|(?<=[0-9][eE])\+(?=[0-9])')
+_JSON_STRING_OR_EXPONENT_PLUS = re.compile(
+    rb'"(?:[^"\\\n]|\\.)*"|(?<=[0-9][eE])\+(?=[0-9])'
+)
 
 
 def mask_json_exponents(data: bytes) -> bytes:
@@ -390,7 +416,9 @@ def mask_json_exponents(data: bytes) -> bytes:
 
 # A backslash escape in a double-quoted key or path segment: \uXXXX,
 # \UXXXXXXXX, \xHH or a single character.
-_KEY_ESCAPE = re.compile(r"\\(?:u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|x([0-9A-Fa-f]{2})|(.))", re.S)
+_KEY_ESCAPE = re.compile(
+    r"\\(?:u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|x([0-9A-Fa-f]{2})|(.))", re.S
+)
 _KEY_SIMPLE_ESCAPES = {
     "b": "\b",
     "t": "\t",
@@ -449,7 +477,9 @@ def _closing_quote(text: str, start: int) -> int:
     return -1
 
 
-def split_config_path(path: str, quotes: str = '"', strip: bool = False, raw: bool = False) -> list[str]:
+def split_config_path(
+    path: str, quotes: str = '"', strip: bool = False, raw: bool = False
+) -> list[str]:
     """
     The key names a JSON, YAML or TOML target path spells, one per segment.
     Dots separate the segments, and a segment wrapped in one of `quotes`
@@ -531,18 +561,22 @@ class TreeSitterParser:
             else:
                 raise ValueError(f"Unsupported file extension: {self.ext}")
         except TypeError:
-             # TODO: Older tree-sitter version fallback -- see note in parser source.
-             if self.ext == ".py":
+            # TODO: Older tree-sitter version fallback -- see note in parser source.
+            if self.ext == ".py":
                 self.language = Language(tree_sitter_python.language(), "python")
-             elif self.ext in (".js", ".jsx"):
-                self.language = Language(tree_sitter_javascript.language(), "javascript")
-             elif self.ext in (".ts", ".tsx"):
-                self.language = Language(tree_sitter_typescript.language_typescript(), "typescript")
-             elif self.ext == ".json":
+            elif self.ext in (".js", ".jsx"):
+                self.language = Language(
+                    tree_sitter_javascript.language(), "javascript"
+                )
+            elif self.ext in (".ts", ".tsx"):
+                self.language = Language(
+                    tree_sitter_typescript.language_typescript(), "typescript"
+                )
+            elif self.ext == ".json":
                 self.language = Language(tree_sitter_json.language(), "json")
-             elif self.ext in (".yml", ".yaml"):
+            elif self.ext in (".yml", ".yaml"):
                 self.language = Language(tree_sitter_yaml.language(), "yaml")
-             elif self.ext == ".toml":
+            elif self.ext == ".toml":
                 self.language = Language(tree_sitter_toml.language(), "toml")
 
         self.parser = Parser(self.language)
@@ -567,7 +601,10 @@ class TreeSitterParser:
         crlf = raw.count(b"\r\n")
         self.line_breaks = None
         if crlf and crlf != raw.count(b"\n"):
-            self.line_breaks = ["\r\n" if line.endswith(b"\r") else "\n" for line in raw.split(b"\n")[:-1]]
+            self.line_breaks = [
+                "\r\n" if line.endswith(b"\r") else "\n"
+                for line in raw.split(b"\n")[:-1]
+            ]
         self.source_bytes = raw.replace(b"\r\n", b"\n")
         # A last line without a line break is read as if it had one, so that
         # code added after it starts a line of its own; the Applier leaves
@@ -604,10 +641,20 @@ class TreeSitterParser:
         Empty lists for config files."""
         ext = self.ext
         if ext == ".py":
-            return ["class_definition"], ["function_definition", "decorated_definition"], ["expression_statement"]
+            return (
+                ["class_definition"],
+                ["function_definition", "decorated_definition"],
+                ["expression_statement"],
+            )
         if ext in (".ts", ".tsx"):
             return (
-                ["class_declaration", "abstract_class_declaration", "interface_declaration", "internal_module", "module"],
+                [
+                    "class_declaration",
+                    "abstract_class_declaration",
+                    "interface_declaration",
+                    "internal_module",
+                    "module",
+                ],
                 [
                     "function_declaration",
                     "generator_function_declaration",
@@ -642,9 +689,19 @@ class TreeSitterParser:
             # A typedef of a struct holds its fields (`P.x` of `typedef
             # struct {...} P;`).
             return (
-                ["struct_specifier", "union_specifier", "enum_specifier", "type_definition"],
+                [
+                    "struct_specifier",
+                    "union_specifier",
+                    "enum_specifier",
+                    "type_definition",
+                ],
                 ["function_definition"],
-                ["declaration", "field_declaration", "preproc_def", "preproc_function_def"],
+                [
+                    "declaration",
+                    "field_declaration",
+                    "preproc_def",
+                    "preproc_function_def",
+                ],
             )
         if ext in CPP_EXTS:
             return (
@@ -657,15 +714,30 @@ class TreeSitterParser:
                     "type_definition",
                 ],
                 ["function_definition"],
-                ["declaration", "field_declaration", "alias_declaration", "preproc_def", "preproc_function_def"],
+                [
+                    "declaration",
+                    "field_declaration",
+                    "alias_declaration",
+                    "preproc_def",
+                    "preproc_function_def",
+                ],
             )
         if ext in RUBY_EXTS:
             return ["class", "module"], ["method", "singleton_method"], ["assignment"]
         if ext in GO_EXTS:
-            return ["type_spec"], ["function_declaration", "method_declaration"], ["const_spec", "var_spec", "type_alias"]
+            return (
+                ["type_spec"],
+                ["function_declaration", "method_declaration"],
+                ["const_spec", "var_spec", "type_alias"],
+            )
         if ext == ".java":
             return (
-                ["class_declaration", "interface_declaration", "enum_declaration", "record_declaration"],
+                [
+                    "class_declaration",
+                    "interface_declaration",
+                    "enum_declaration",
+                    "record_declaration",
+                ],
                 ["method_declaration", "constructor_declaration"],
                 ["field_declaration", "constant_declaration"],
             )
@@ -693,7 +765,9 @@ class TreeSitterParser:
         c_family = self.ext in C_EXTS + CPP_EXTS
         keywords: tuple[str, ...] = ()
         if c_family:
-            keywords = ("struct", "union", "enum") + (("class",) if self.ext in CPP_EXTS else ())
+            keywords = ("struct", "union", "enum") + (
+                ("class",) if self.ext in CPP_EXTS else ()
+            )
         elif self.ext in (".ts", ".tsx"):
             keywords = ("type", "interface")
         keyword = None
@@ -715,12 +789,18 @@ class TreeSitterParser:
                 written = " ".join(re.findall(r"const|volatile|&&|&", mark.group(1)))
                 rest = rest[: mark.start() + 1]
             opening = self._opening_paren(rest)
-            if opening is not None and not (c_family and re.search(r"\boperator\s*$", rest[:opening])):
+            if opening is not None and not (
+                c_family and re.search(r"\boperator\s*$", rest[:opening])
+            ):
                 key = c_parameter_key if c_family else parameter_key
                 types = [key(t) for t in split_top_level(rest[opening + 1 : -1], ",")]
                 if types == [""] or (c_family and types == ["void"]):
                     types = []
-                last, params, qualifiers = rest[:opening].rstrip(), tuple(types), written
+                last, params, qualifiers = (
+                    rest[:opening].rstrip(),
+                    tuple(types),
+                    written,
+                )
         parts[-1] = last
         names = split_cpp_name(last) if c_family else (last,)
         return Target(text, keyword, parts, names, params, qualifiers)
@@ -814,7 +894,10 @@ class TreeSitterParser:
                 if found is not None:
                     return found
         return self._search_tree_dotted(
-            self.tree.root_node, target, class_types, class_types + func_types + var_types
+            self.tree.root_node,
+            target,
+            class_types,
+            class_types + func_types + var_types,
         )
 
     def find_container(self, target_name: str) -> Node | None:
@@ -833,13 +916,25 @@ class TreeSitterParser:
         root = self.tree.root_node
         target = self.parse_target(target_name)
         node = self._search_tree_dotted(root, target, class_types, class_types)
-        spec = node.child_by_field_name("type") if node is not None and node.type == "type_definition" else None
-        tag = spec.child_by_field_name("name") if spec is not None and spec.type in _C_TAG_KEYWORDS else None
+        spec = (
+            node.child_by_field_name("type")
+            if node is not None and node.type == "type_definition"
+            else None
+        )
+        tag = (
+            spec.child_by_field_name("name")
+            if spec is not None and spec.type in _C_TAG_KEYWORDS
+            else None
+        )
         if tag is not None and spec.child_by_field_name("body") is None:
             name = self.node_text(tag)
             keyword = _C_TAG_KEYWORDS[spec.type]
-            tagged = target._replace(keyword=keyword, parts=target.parts[:-1] + [name], names=(name,))
-            node = self._search_tree_dotted(root, tagged, class_types, class_types) or node
+            tagged = target._replace(
+                keyword=keyword, parts=target.parts[:-1] + [name], names=(name,)
+            )
+            node = (
+                self._search_tree_dotted(root, tagged, class_types, class_types) or node
+            )
         return node
 
     def _search_tree_dotted(
@@ -866,20 +961,35 @@ class TreeSitterParser:
         return self._search_from([root], target, 0, class_types, types)
 
     def _search_from(
-        self, containers: list[Node], target: Target, i: int, class_types: list[str], types: list[str]
+        self,
+        containers: list[Node],
+        target: Target,
+        i: int,
+        class_types: list[str],
+        types: list[str],
     ) -> Node | None:
         """_search_tree_dotted from part i of `target` on, in `containers`."""
         if i == len(target.parts) - 1:
-            found = [c for container in containers for c in self.candidates(container, target.names[-1], types)]
+            found = [
+                c
+                for container in containers
+                for c in self.candidates(container, target.names[-1], types)
+            ]
             if len(containers) > 1:
                 # The blocks of a namespace opened again: a declaration in
                 # one of them, rather than one nested deeper in another.
-                scopes = containers + [block.child_by_field_name("body") for block in containers]
+                scopes = containers + [
+                    block.child_by_field_name("body") for block in containers
+                ]
                 own = [c for c in found if self._scope(c.node) in scopes]
                 found = own or found
             return self.select(found, target)
         part = target.parts[i]
-        found = [c for container in containers for c in self.candidates(container, part, class_types)]
+        found = [
+            c
+            for container in containers
+            for c in self.candidates(container, part, class_types)
+        ]
         searched: list[Node] = []
         for candidate in sorted(found, key=lambda c: (c.rank, c.node.start_byte)):
             if candidate.node in searched:
@@ -891,7 +1001,9 @@ class TreeSitterParser:
                 return node
         return None
 
-    def merged_containers(self, found: Node, name: str, class_types: list[str]) -> list[Node]:
+    def merged_containers(
+        self, found: Node, name: str, class_types: list[str]
+    ) -> list[Node]:
         """
         `found`, the container that one part of a dotted target names, with
         the other declarations of `name` in its scope that are one container
@@ -909,11 +1021,13 @@ class TreeSitterParser:
         while stack:
             curr = stack.pop()
             if curr.type in _SCOPE_WRAPPERS + ("expression_statement",) or (
-                curr.type == "declaration_list" and curr.parent.type == "linkage_specification"
+                curr.type == "declaration_list"
+                and curr.parent.type == "linkage_specification"
             ):
                 stack.extend(curr.named_children)
             elif (
-                curr.type in tuple(class_types) + ("function_declaration", "enum_declaration")
+                curr.type
+                in tuple(class_types) + ("function_declaration", "enum_declaration")
                 and self._scope(curr) == scope
                 and self.declared_name(curr, name) is not None
             ):
@@ -955,7 +1069,8 @@ class TreeSitterParser:
                         c
                         for c in declarator.named_children
                         if c.type.endswith("declarator")
-                        or c.type in _C_NAMES + ("qualified_identifier", "template_function")
+                        or c.type
+                        in _C_NAMES + ("qualified_identifier", "template_function")
                     ),
                     None,
                 )
@@ -975,22 +1090,42 @@ class TreeSitterParser:
         if node.type == "function_definition":
             name = self._extract_c_function_name(node)
             return [name] if name is not None else []
-        if node.type in C_TYPE_SPECIFIERS + ("namespace_definition", "alias_declaration", "preproc_def", "preproc_function_def"):
+        if node.type in C_TYPE_SPECIFIERS + (
+            "namespace_definition",
+            "alias_declaration",
+            "preproc_def",
+            "preproc_function_def",
+        ):
             name = node.child_by_field_name("name")
-            if name is None or (node.type in C_TYPE_SPECIFIERS and not self.c_declares_type(node)):
+            if name is None or (
+                node.type in C_TYPE_SPECIFIERS and not self.c_declares_type(node)
+            ):
                 return []
             return [name]
         if node.type in ("declaration", "field_declaration", "type_definition"):
             names = []
             for declarator in node.children_by_field_name("declarator"):
                 binding = declarator
-                while binding is not None and binding.type in ("init_declarator", "reference_declarator"):
+                while binding is not None and binding.type in (
+                    "init_declarator",
+                    "reference_declarator",
+                ):
                     binding = binding.child_by_field_name("declarator") or next(
-                        (c for c in binding.named_children if c.type.endswith("declarator")), None
+                        (
+                            c
+                            for c in binding.named_children
+                            if c.type.endswith("declarator")
+                        ),
+                        None,
                     )
-                if binding is not None and binding.type == "structured_binding_declarator":
+                if (
+                    binding is not None
+                    and binding.type == "structured_binding_declarator"
+                ):
                     # `auto [x, y] = p;`
-                    names.extend(c for c in binding.named_children if c.type == "identifier")
+                    names.extend(
+                        c for c in binding.named_children if c.type == "identifier"
+                    )
                     continue
                 name = self.c_declarator_name(declarator)
                 if name is not None:
@@ -1033,7 +1168,10 @@ class TreeSitterParser:
         if name.type == "operator_cast":
             return True
         parent = name.parent
-        while parent is not None and parent.type in ("qualified_identifier", "template_function"):
+        while parent is not None and parent.type in (
+            "qualified_identifier",
+            "template_function",
+        ):
             parent = parent.parent
         return parent is not None and parent.type == "function_declarator"
 
@@ -1041,7 +1179,11 @@ class TreeSitterParser:
         """The name a name node gives its symbol as a target: its text, a
         C++ destructor or operator name written as c_name writes it, and a
         conversion operator without its parameters (`operator bool`)."""
-        if self.ext not in C_EXTS + CPP_EXTS or name.type not in ("destructor_name", "operator_name", "operator_cast"):
+        if self.ext not in C_EXTS + CPP_EXTS or name.type not in (
+            "destructor_name",
+            "operator_name",
+            "operator_cast",
+        ):
             return self.node_text(name)
         end = name.end_byte
         if name.type == "operator_cast":
@@ -1067,9 +1209,13 @@ class TreeSitterParser:
         if self.ext in C_EXTS + CPP_EXTS:
             return self.c_declared_names(node)
         if node.type in ("const_spec", "var_spec") and self.ext in GO_EXTS:
-            return [c for c in node.children_by_field_name("name") if c.type == "identifier"]
+            return [
+                c for c in node.children_by_field_name("name") if c.type == "identifier"
+            ]
         # A JS class field names itself in its `property`, a TS one in `name`.
-        name = node.child_by_field_name("property" if node.type == "field_definition" else "name")
+        name = node.child_by_field_name(
+            "property" if node.type == "field_definition" else "name"
+        )
         if name is not None:
             return [name]
         if node.type == "expression_statement":
@@ -1079,8 +1225,17 @@ class TreeSitterParser:
             return []
         if node.type == "assignment" and self.ext in RUBY_EXTS:
             first = node.named_children[0] if node.named_children else None
-            return [first] if first is not None and first.type in ("constant", "identifier") else []
-        if node.type in ("variable_declaration", "lexical_declaration", "field_declaration", "constant_declaration"):
+            return (
+                [first]
+                if first is not None and first.type in ("constant", "identifier")
+                else []
+            )
+        if node.type in (
+            "variable_declaration",
+            "lexical_declaration",
+            "field_declaration",
+            "constant_declaration",
+        ):
             names = (
                 c.child_by_field_name("name")
                 for c in node.named_children
@@ -1095,11 +1250,15 @@ class TreeSitterParser:
         None. A C++ class or namespace named with its scope (`struct A::B
         {...}`, `namespace a::b {}`) names both its whole name and its last
         one (`A::B` and `B`)."""
-        if self.ext in C_EXTS + CPP_EXTS and name.lstrip().startswith(("~", "operator")):
+        if self.ext in C_EXTS + CPP_EXTS and name.lstrip().startswith(
+            ("~", "operator")
+        ):
             name = c_name(name)
         for n in self.declared_names(node):
             text = self.symbol_name(n)
-            if text == name or (n.type in _QUALIFIED_NAMES and split_cpp_name(text)[-1] == name):
+            if text == name or (
+                n.type in _QUALIFIED_NAMES and split_cpp_name(text)[-1] == name
+            ):
                 return n
         return None
 
@@ -1134,9 +1293,16 @@ class TreeSitterParser:
         if node.type in ("declaration", "field_declaration"):
             if self.c_declares_function(name):
                 return 2
-            extern = any(c.type == "storage_class_specifier" and self.node_text(c) == "extern" for c in node.children)
+            extern = any(
+                c.type == "storage_class_specifier" and self.node_text(c) == "extern"
+                for c in node.children
+            )
             valued = name
-            while valued is not None and valued != node and valued.type != "init_declarator":
+            while (
+                valued is not None
+                and valued != node
+                and valued.type != "init_declarator"
+            ):
                 valued = valued.parent
             if extern and valued is not None and valued.type != "init_declarator":
                 return 2
@@ -1154,7 +1320,10 @@ class TreeSitterParser:
             and parent.parent is not None
             and (
                 parent.type in _SCOPE_WRAPPERS
-                or (parent.type == "declaration_list" and parent.parent.type == "linkage_specification")
+                or (
+                    parent.type == "declaration_list"
+                    and parent.parent.type == "linkage_specification"
+                )
                 or (parent.type == "expression_statement" and node.type in NAMESPACES)
             )
         ):
@@ -1168,18 +1337,29 @@ class TreeSitterParser:
         ...)`) before any class or namespace (the fields of a struct defined
         in a function are its own). Macros, functions and types are never
         local."""
-        if node.type not in ("declaration", "field_declaration", "type_definition", "alias_declaration"):
+        if node.type not in (
+            "declaration",
+            "field_declaration",
+            "type_definition",
+            "alias_declaration",
+        ):
             return False
         parent = node.parent
         while parent is not None:
             if parent.type == "compound_statement":
                 return True
-            if parent.type in ("field_declaration_list", "declaration_list", "translation_unit"):
+            if parent.type in (
+                "field_declaration_list",
+                "declaration_list",
+                "translation_unit",
+            ):
                 return False
             parent = parent.parent
         return False
 
-    def candidates(self, node: Node, name: str, valid_types: list[str]) -> list[Candidate]:
+    def candidates(
+        self, node: Node, name: str, valid_types: list[str]
+    ) -> list[Candidate]:
         """
         The declarations of `name` of the valid_types below `node`, in one
         scope: that of the first one found breadth first, its other
@@ -1196,20 +1376,34 @@ class TreeSitterParser:
             curr = queue.pop(0)
             if name == "default" and curr.type == "export_statement":
                 value = self.anonymous_default_export(curr)
-                if value is not None and DEFAULT_EXPORT_KINDS[value.type] in valid_types:
-                    return [Candidate(value, ("default",), None, None, False, None, None, "", 0)]
+                if (
+                    value is not None
+                    and DEFAULT_EXPORT_KINDS[value.type] in valid_types
+                ):
+                    return [
+                        Candidate(
+                            value, ("default",), None, None, False, None, None, "", 0
+                        )
+                    ]
             for match in self._declarations_in(curr, valid_types, name):
-                found = self.scope_candidates([self._scope(match[0])], name, valid_types)
+                found = self.scope_candidates(
+                    [self._scope(match[0])], name, valid_types
+                )
                 if not any(c.node == match[0] for c in found):
                     found.append(self.candidate(*match))
                 return found
             if curr.type == "decorated_definition":
                 # A decorated Python function is found as its decorated_definition.
-                curr = next((c for c in curr.named_children if c.type == "function_definition"), curr)
+                curr = next(
+                    (c for c in curr.named_children if c.type == "function_definition"),
+                    curr,
+                )
             queue.extend(curr.named_children)
         return []
 
-    def _declarations_in(self, node: Node, valid_types: list[str], name: str | None) -> list[tuple[Node, Node]]:
+    def _declarations_in(
+        self, node: Node, valid_types: list[str], name: str | None
+    ) -> list[tuple[Node, Node]]:
         """(node, name node) for each name that `node`, of one of the
         valid_types, declares (only `name`, when it is given), a decorated
         Python function by its function's name, so that the edits take its
@@ -1219,7 +1413,10 @@ class TreeSitterParser:
             return []
         inner = node
         if node.type == "decorated_definition":
-            inner = next((c for c in node.named_children if c.type == "function_definition"), node)
+            inner = next(
+                (c for c in node.named_children if c.type == "function_definition"),
+                node,
+            )
         if self.ext in C_EXTS + CPP_EXTS and self._c_local(inner):
             return []
         if name is None:
@@ -1227,12 +1424,16 @@ class TreeSitterParser:
         declared = self.declared_name(inner, name)
         return [(node, declared)] if declared is not None else []
 
-    def scope_candidates(self, scopes: list[Node], name: str, valid_types: list[str]) -> list[Candidate]:
+    def scope_candidates(
+        self, scopes: list[Node], name: str, valid_types: list[str]
+    ) -> list[Candidate]:
         """The declarations of `name` of the valid_types that `scopes`
         declare it in, in document order (scope_declarations), however the
         name is spaced (`operator ==`)."""
         groups = self.scope_declarations(scopes, valid_types, name).values()
-        return sorted((c for group in groups for c in group), key=lambda c: c.node.start_byte)
+        return sorted(
+            (c for group in groups for c in group), key=lambda c: c.node.start_byte
+        )
 
     def scope_declarations(
         self, scopes: list[Node], valid_types: list[str], name: str | None = None
@@ -1253,9 +1454,12 @@ class TreeSitterParser:
                 curr = queue.pop(0)
                 for node, declared in self._declarations_in(curr, valid_types, name):
                     if self._scope(node) == scope:
-                        found.setdefault(self.symbol_name(declared), []).append(self.candidate(node, declared))
+                        found.setdefault(self.symbol_name(declared), []).append(
+                            self.candidate(node, declared)
+                        )
                 if curr.type in _SCOPE_WRAPPERS + ("expression_statement",) or (
-                    curr.type == "declaration_list" and curr.parent.type == "linkage_specification"
+                    curr.type == "declaration_list"
+                    and curr.parent.type == "linkage_specification"
                 ):
                     queue.extend(curr.named_children)
         for group in found.values():
@@ -1272,7 +1476,8 @@ class TreeSitterParser:
             parent = node.parent
             if (
                 keyword is not None
-                and parent.type in ("type_definition", "declaration", "field_declaration")
+                and parent.type
+                in ("type_definition", "declaration", "field_declaration")
                 and parent.child_by_field_name("type") == node
             ):
                 unit = parent
@@ -1281,17 +1486,34 @@ class TreeSitterParser:
         function, params, key, qualifiers = False, None, None, ""
         if c_family and (
             node.type == "function_definition"
-            or (node.type in ("declaration", "field_declaration") and self.c_declares_function(name))
+            or (
+                node.type in ("declaration", "field_declaration")
+                and self.c_declares_function(name)
+            )
         ):
             function = True
             params, qualifiers = self._c_parameters(name)
-        elif self.ext == ".java" and node.type in ("method_declaration", "constructor_declaration"):
+        elif self.ext == ".java" and node.type in (
+            "method_declaration",
+            "constructor_declaration",
+        ):
             function = True
             params = self._java_parameters(node.child_by_field_name("parameters"))
         if params is not None:
-            key = tuple((c_parameter_key if c_family else parameter_key)(text) for text in params)
+            key = tuple(
+                (c_parameter_key if c_family else parameter_key)(text)
+                for text in params
+            )
         return Candidate(
-            node, self.qualified_name(name), keyword, unit, function, params, key, qualifiers, self.definition_rank(node, name)
+            node,
+            self.qualified_name(name),
+            keyword,
+            unit,
+            function,
+            params,
+            key,
+            qualifiers,
+            self.definition_rank(node, name),
         )
 
     def qualified_name(self, name: Node) -> tuple[str, ...]:
@@ -1305,9 +1527,16 @@ class TreeSitterParser:
         names = [self.symbol_name(name)]
         if self.ext in CPP_EXTS:
             child, parent = name, name.parent
-            while parent is not None and parent.type in ("qualified_identifier", "template_function"):
+            while parent is not None and parent.type in (
+                "qualified_identifier",
+                "template_function",
+            ):
                 scope = parent.child_by_field_name("scope")
-                if parent.type == "qualified_identifier" and scope is not None and scope != child:
+                if (
+                    parent.type == "qualified_identifier"
+                    and scope is not None
+                    and scope != child
+                ):
                     if scope.type == "template_type":
                         scope = scope.child_by_field_name("name") or scope
                     names.insert(0, self.node_text(scope))
@@ -1320,12 +1549,26 @@ class TreeSitterParser:
         attributes (_c_parameter_names; a lone `void` being none, `...`
         itself), and its method qualifiers (`const`, `&&`) or ''."""
         declarator = name.parent
-        while declarator is not None and declarator.type in ("qualified_identifier", "template_function"):
+        while declarator is not None and declarator.type in (
+            "qualified_identifier",
+            "template_function",
+        ):
             declarator = declarator.parent
         if name.type == "operator_cast":
             # `operator bool() const` holds its own parameters.
-            declarator = next((c for c in name.named_children if c.type == "abstract_function_declarator"), None)
-        params = declarator.child_by_field_name("parameters") if declarator is not None else None
+            declarator = next(
+                (
+                    c
+                    for c in name.named_children
+                    if c.type == "abstract_function_declarator"
+                ),
+                None,
+            )
+        params = (
+            declarator.child_by_field_name("parameters")
+            if declarator is not None
+            else None
+        )
         if params is None:
             return (), ""
         shown = []
@@ -1339,10 +1582,20 @@ class TreeSitterParser:
             if child.type == "optional_parameter_declaration":
                 # Without its default value (`int n = 1`).
                 end = next((c.start_byte for c in child.children if c.type == "="), end)
-            shown.append(parameter_display(self._text_without(child.start_byte, end, self._c_parameter_names(child))))
+            shown.append(
+                parameter_display(
+                    self._text_without(
+                        child.start_byte, end, self._c_parameter_names(child)
+                    )
+                )
+            )
         if shown == ["void"]:
             shown = []
-        qualifiers = " ".join(self.node_text(c) for c in declarator.children if c.type in _CPP_METHOD_QUALIFIERS)
+        qualifiers = " ".join(
+            self.node_text(c)
+            for c in declarator.children
+            if c.type in _CPP_METHOD_QUALIFIERS
+        )
         return tuple(shown), qualifiers
 
     def _c_parameter_names(self, param: Node) -> list[Node]:
@@ -1362,7 +1615,9 @@ class TreeSitterParser:
                     "parameter_declaration",
                     "optional_parameter_declaration",
                 ):
-                    found.append(self.c_declarator_name(child.child_by_field_name("declarator")))
+                    found.append(
+                        self.c_declarator_name(child.child_by_field_name("declarator"))
+                    )
                 stack.append(child)
         return [n for n in found if n is not None]
 
@@ -1375,12 +1630,28 @@ class TreeSitterParser:
         for child in params.named_children if params is not None else []:
             if child.type not in ("formal_parameter", "spread_parameter"):
                 continue
-            start = next((c.start_byte for c in child.named_children if c.type != "modifiers"), child.start_byte)
+            start = next(
+                (c.start_byte for c in child.named_children if c.type != "modifiers"),
+                child.start_byte,
+            )
             own = child.child_by_field_name("name")
             if child.type == "spread_parameter":
-                declarator = next((c for c in child.named_children if c.type == "variable_declarator"), None)
-                own = declarator.child_by_field_name("name") if declarator is not None else None
-            shown.append(parameter_display(self._text_without(start, child.end_byte, own)))
+                declarator = next(
+                    (
+                        c
+                        for c in child.named_children
+                        if c.type == "variable_declarator"
+                    ),
+                    None,
+                )
+                own = (
+                    declarator.child_by_field_name("name")
+                    if declarator is not None
+                    else None
+                )
+            shown.append(
+                parameter_display(self._text_without(start, child.end_byte, own))
+            )
         return tuple(shown)
 
     def _text_without(self, start: int, end: int, nodes) -> str:
@@ -1391,7 +1662,9 @@ class TreeSitterParser:
         if not isinstance(nodes, list):
             nodes = [nodes]
         parts, pos = [], start
-        for node in sorted((n for n in nodes if n is not None), key=lambda n: n.start_byte):
+        for node in sorted(
+            (n for n in nodes if n is not None), key=lambda n: n.start_byte
+        ):
             if node.start_byte < pos or node.end_byte > end:
                 continue
             parts.append(src[pos : node.start_byte] + b" ")
@@ -1436,29 +1709,54 @@ class TreeSitterParser:
         names = target.names
         match = [c for c in found if c.names == names]
         if not match and self.ext in CPP_EXTS:
-            match = [c for c in found if len(c.names) > len(names) and c.names[-len(names) :] == names]
+            match = [
+                c
+                for c in found
+                if len(c.names) > len(names) and c.names[-len(names) :] == names
+            ]
         if target.keyword is not None:
-            match = [c for c in match if c.keyword == target.keyword and target.params is None]
+            match = [
+                c
+                for c in match
+                if c.keyword == target.keyword and target.params is None
+            ]
         else:
             others = [c for c in match if c.keyword is None]
             if others:
-                match = [c for c in match if c.keyword is None or any(c.unit == o.node for o in others)]
+                match = [
+                    c
+                    for c in match
+                    if c.keyword is None or any(c.unit == o.node for o in others)
+                ]
             if target.params is not None:
                 match = [c for c in match if c.function and c.key == target.params]
                 if target.qualifiers is not None:
                     match = [c for c in match if c.qualifiers == target.qualifiers]
                 elif any(not c.qualifiers for c in match):
                     match = [c for c in match if not c.qualifiers]
-            elif self.ext in C_EXTS + CPP_EXTS + (".java",) and any(not c.function for c in match):
+            elif self.ext in C_EXTS + CPP_EXTS + (".java",) and any(
+                not c.function for c in match
+            ):
                 match = [c for c in match if not c.function]
-            elif self.ext in JS_EXTS and any(c.node.type in _JS_FUNCTIONS for c in match):
+            elif self.ext in JS_EXTS and any(
+                c.node.type in _JS_FUNCTIONS for c in match
+            ):
                 match = [c for c in match if c.node.type in _JS_FUNCTIONS]
         symbols: dict[tuple, list[Candidate]] = {}
         for c in match:
             overloads = c.function and self.ext in CPP_EXTS + (".java",)
-            symbols.setdefault((c.names, c.key, c.qualifiers) if overloads else (c.names,), []).append(c)
+            symbols.setdefault(
+                (c.names, c.key, c.qualifiers) if overloads else (c.names,), []
+            ).append(c)
         firsts = [
-            min(group, key=lambda c: (c.rank, self._conditional_depth(c.node), c.node.start_byte))
+            min(
+                group,
+                key=lambda c: (
+                    c.rank,
+                    self._conditional_depth(c.node),
+                    c.node.start_byte,
+                ),
+            )
             for group in symbols.values()
         ]
         if len(firsts) > 1:
@@ -1493,14 +1791,26 @@ class TreeSitterParser:
                     label += " " + c.qualifiers
             named.append(f"{prefix}{label} (line {self.listed_line(c.node)})")
         if all(c.names == symbols[0].names for c in symbols):
-            hint = "add the parameter types" if target.params is None else "add the method qualifiers"
-            return ApplierError(f"'{target.text}' is overloaded: {', '.join(named)}; {hint}.")
-        return ApplierError(f"'{target.text}' is ambiguous: {', '.join(named)}; use one of these targets.")
+            hint = (
+                "add the parameter types"
+                if target.params is None
+                else "add the method qualifiers"
+            )
+            return ApplierError(
+                f"'{target.text}' is overloaded: {', '.join(named)}; {hint}."
+            )
+        return ApplierError(
+            f"'{target.text}' is ambiguous: {', '.join(named)}; use one of these targets."
+        )
 
     def listed_line(self, node: Node) -> int:
         """The line list_symbols gives the symbol `node`: that of its C++
         `template <...>` header when it has one, else its own."""
-        while self.ext in CPP_EXTS and node.parent is not None and node.parent.type == "template_declaration":
+        while (
+            self.ext in CPP_EXTS
+            and node.parent is not None
+            and node.parent.type == "template_declaration"
+        ):
             node = node.parent
         return node.start_point[0] + 1
 
@@ -1508,9 +1818,16 @@ class TreeSitterParser:
         """Whether `node` is a Python function decorated with typing.overload
         (`@overload`, `@typing.overload`): a stub that only announces the
         definition after it."""
-        return self.ext == ".py" and node.type == "decorated_definition" and any(
-            c.type == "decorator" and re.fullmatch(r"@\s*(?:\w+\s*\.\s*)*overload", self.node_text(c).strip())
-            for c in node.children
+        return (
+            self.ext == ".py"
+            and node.type == "decorated_definition"
+            and any(
+                c.type == "decorator"
+                and re.fullmatch(
+                    r"@\s*(?:\w+\s*\.\s*)*overload", self.node_text(c).strip()
+                )
+                for c in node.children
+            )
         )
 
     def anonymous_default_export(self, node: Node) -> Node | None:
@@ -1594,7 +1911,8 @@ class TreeSitterParser:
             pair, node = None, self.yaml_mapping(doc)
             for part in parts:
                 pair = next(
-                    (e for e in self.yaml_entries(node) if self._yaml_key_is(e, part)), None
+                    (e for e in self.yaml_entries(node) if self._yaml_key_is(e, part)),
+                    None,
                 )
                 if pair is None:
                     break
@@ -1623,7 +1941,11 @@ class TreeSitterParser:
         if mapping.type == "block_mapping":
             return [c for c in mapping.named_children if c.type == "block_mapping_pair"]
         if mapping.type == "flow_mapping":
-            return [c for c in mapping.named_children if c.type in ("flow_pair", "flow_node")]
+            return [
+                c
+                for c in mapping.named_children
+                if c.type in ("flow_pair", "flow_node")
+            ]
         return []
 
     @staticmethod
@@ -1657,11 +1979,20 @@ class TreeSitterParser:
         something else or nothing."""
         if node is not None and node.type == "document":
             node = next(
-                (c for c in node.named_children if c.type in ("block_node", "flow_node")), None
+                (
+                    c
+                    for c in node.named_children
+                    if c.type in ("block_node", "flow_node")
+                ),
+                None,
             )
         while node is not None and node.type in ("block_node", "flow_node"):
             node = next(
-                (c for c in node.named_children if c.type not in ("anchor", "tag", "comment")),
+                (
+                    c
+                    for c in node.named_children
+                    if c.type not in ("anchor", "tag", "comment")
+                ),
                 None,
             )
         if node is not None and node.type in ("block_mapping", "flow_mapping"):
@@ -1733,7 +2064,11 @@ class TreeSitterParser:
         """The names a TOML [table] or [[array]] header spells, or None if
         the node has no header key."""
         header = table.named_children[0] if table.named_children else None
-        if header is None or header.type not in ("bare_key", "quoted_key", "dotted_key"):
+        if header is None or header.type not in (
+            "bare_key",
+            "quoted_key",
+            "dotted_key",
+        ):
             return None
         return toml_key_names(self.node_text(header))
 
@@ -1771,7 +2106,9 @@ class TreeSitterParser:
                             return self.node_text(sub)
         return None
 
-    def _find_go_method_by_receiver(self, receiver_type: str, method_name: str) -> Node | None:
+    def _find_go_method_by_receiver(
+        self, receiver_type: str, method_name: str
+    ) -> Node | None:
         """
         Walk top-level method_declarations and match (receiver_type, method_name).
         Go methods are top-level siblings to their receiver type, so we can't use
@@ -1864,7 +2201,11 @@ class TreeSitterParser:
                     return val_inner
             return None
         # Unwrap common wrappers: expression_list, unary_expression, parenthesized_expression
-        if node.type in ("expression_list", "unary_expression", "parenthesized_expression"):
+        if node.type in (
+            "expression_list",
+            "unary_expression",
+            "parenthesized_expression",
+        ):
             for c in node.named_children:
                 result = self._walk_for_keyed_func_literal(c, field_name)
                 if result is not None:
@@ -1878,6 +2219,7 @@ class TreeSitterParser:
         to `var_name`. Works for plain `const/let/var` declarations and ones
         wrapped in `export`.
         """
+
         def walk(parent):
             for child in parent.named_children:
                 if child.type in ("lexical_declaration", "variable_declaration"):
@@ -1910,7 +2252,11 @@ class TreeSitterParser:
                                 continue
                             k_text = self.node_text(key_node).strip()
                             # Strip quotes for string keys
-                            if len(k_text) >= 2 and k_text[0] in "\"'`" and k_text[-1] in "\"'`":
+                            if (
+                                len(k_text) >= 2
+                                and k_text[0] in "\"'`"
+                                and k_text[-1] in "\"'`"
+                            ):
                                 k_text = k_text[1:-1]
                             if k_text != field_name:
                                 continue
@@ -1928,6 +2274,7 @@ class TreeSitterParser:
                     if result is not None:
                         return result
             return None
+
         return walk(self.tree.root_node)
 
     def js_bound_function(self, node: Node, name: str | None = None) -> Node | None:
@@ -1937,11 +2284,20 @@ class TreeSitterParser:
         declares several, or destructures). None if that value is something
         else, or node is no such declaration. The variable_declarator holding
         the name is the returned node's parent."""
-        if self.ext not in JS_EXTS or node.type not in ("lexical_declaration", "variable_declaration"):
+        if self.ext not in JS_EXTS or node.type not in (
+            "lexical_declaration",
+            "variable_declaration",
+        ):
             return None
-        declarators = [c for c in node.named_children if c.type == "variable_declarator"]
+        declarators = [
+            c for c in node.named_children if c.type == "variable_declarator"
+        ]
         if name is None:
-            only = declarators[0].child_by_field_name("name") if len(declarators) == 1 else None
+            only = (
+                declarators[0].child_by_field_name("name")
+                if len(declarators) == 1
+                else None
+            )
             if only is None or only.type != "identifier":
                 return None
             name = self.node_text(only)
@@ -1950,7 +2306,11 @@ class TreeSitterParser:
             if name_node is None or self.node_text(name_node) != name:
                 continue
             value = decl.child_by_field_name("value")
-            return value if value is not None and value.type in JS_FUNCTION_VALUES else None
+            return (
+                value
+                if value is not None and value.type in JS_FUNCTION_VALUES
+                else None
+            )
         return None
 
     def go_bound_function(self, node: Node, name: str) -> Node | None:
@@ -1959,9 +2319,15 @@ class TreeSitterParser:
         that value is something else, or node is no such spec."""
         if self.ext not in GO_EXTS or node.type != "var_spec":
             return None
-        names = [c for c in node.children_by_field_name("name") if c.type == "identifier"]
+        names = [
+            c for c in node.children_by_field_name("name") if c.type == "identifier"
+        ]
         value = node.child_by_field_name("value")
-        values = [c for c in value.named_children if "comment" not in c.type] if value is not None else []
+        values = (
+            [c for c in value.named_children if "comment" not in c.type]
+            if value is not None
+            else []
+        )
         for k, name_node in enumerate(names):
             if self.node_text(name_node) == name and len(values) == len(names):
                 return values[k] if values[k].type == "func_literal" else None
