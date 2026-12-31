@@ -5809,6 +5809,997 @@ def test_feedback_reexports():
     )
 
 
+def test_feedback_js_arrays():
+    print(
+        "\n═══ append_to_array / remove_from_array on JS/TS arrays, 'default' and 'module.exports' targets ═══"
+    )
+
+    def append(target, value):
+        return lambda a: a.append_to_array(target, value)
+
+    def remove(target, value):
+        return lambda a: a.remove_from_array(target, value)
+
+    multi = "export const A = [\n  'x',\n  'y',\n];\n"
+    multi_after = "export const A = [\n  'x',\n  'y',\n  'z',\n];\n"
+    flat = "export default [\n  js.configs.recommended,\n  { rules: { semi: 'error' } },\n];\n"
+    tailwind = (
+        "module.exports = {\n"
+        "  content: ['./src/**/*.{js,ts}'],\n"
+        "  theme: {\n    extend: {},\n  },\n"
+        "  plugins: [],\n"
+        "};\n"
+    )
+    # (label, file name, source, action, expected file text)
+    cases = [
+        # Layout of the array is kept, in every JS/TS extension.
+        ("append: one per line", "c.ts", multi, append("A", "'z'"), multi_after),
+        (
+            "append: one per line, no trailing comma",
+            "c.ts",
+            "const A = [\n  'x',\n  'y'\n];\n",
+            append("A", "'z'"),
+            "const A = [\n  'x',\n  'y',\n  'z'\n];\n",
+        ),
+        (
+            "append: inline",
+            "c.ts",
+            "const A = ['x', 'y'];\n",
+            append("A", "'z'"),
+            "const A = ['x', 'y', 'z'];\n",
+        ),
+        (
+            "append: inline with a trailing comma",
+            "c.ts",
+            "const A = ['x', 'y',];\n",
+            append("A", "'z'"),
+            "const A = ['x', 'y', 'z',];\n",
+        ),
+        (
+            "append: .js",
+            "c.js",
+            "const A = ['x', 'y'];\n",
+            append("A", "'z'"),
+            "const A = ['x', 'y', 'z'];\n",
+        ),
+        (
+            "append: .tsx",
+            "c.tsx",
+            multi,
+            append("A", "'z'"),
+            multi_after,
+        ),
+        (
+            "append: .mts",
+            "c.mts",
+            "let A = [1, 2];\n",
+            append("A", "3"),
+            "let A = [1, 2, 3];\n",
+        ),
+        (
+            "append: .mjs",
+            "c.mjs",
+            "var A = [1, 2];\n",
+            append("A", "3"),
+            "var A = [1, 2, 3];\n",
+        ),
+        (
+            "append: .cjs",
+            "c.cjs",
+            "const A = [1, 2];\n",
+            append("A", "3"),
+            "const A = [1, 2, 3];\n",
+        ),
+        (
+            "append: .jsx",
+            "c.jsx",
+            multi,
+            append("A", "'z'"),
+            multi_after,
+        ),
+        (
+            "append: .cts",
+            "c.cts",
+            multi,
+            append("A", "'z'"),
+            multi_after,
+        ),
+        (
+            "append: a non-exported array",
+            "c.ts",
+            "const A = [\n  1,\n];\nconst B = [\n  2,\n];\n",
+            append("B", "3"),
+            "const A = [\n  1,\n];\nconst B = [\n  2,\n  3,\n];\n",
+        ),
+        (
+            "append: empty array",
+            "c.ts",
+            "const A = [];\n",
+            append("A", "'z'"),
+            "const A = ['z'];\n",
+        ),
+        (
+            "append: empty array spread over two lines",
+            "c.ts",
+            "const A = [\n];\n",
+            append("A", "'z'"),
+            "const A = [\n  'z',\n];\n",
+        ),
+        (
+            "append: array of objects with comments",
+            "c.ts",
+            "export const R = [\n  // first\n  { a: 1 }, // one\n  { b: 2 }, // two\n];\n",
+            append("R", "{ c: 3 }"),
+            "export const R = [\n  // first\n  { a: 1 }, // one\n  { b: 2 }, // two\n  { c: 3 },\n];\n",
+        ),
+        (
+            "append: a multi-line object value",
+            "c.ts",
+            "const R = [\n  { a: 1 },\n];\n",
+            append("R", "{\n  b: 2,\n}"),
+            "const R = [\n  { a: 1 },\n  {\n    b: 2,\n  },\n];\n",
+        ),
+        (
+            "append: after the last element, before a comment line",
+            "c.ts",
+            "const A = [\n  'x',\n  // more later\n];\n",
+            append("A", "'y'"),
+            "const A = [\n  'x',\n  'y',\n  // more later\n];\n",
+        ),
+        (
+            "append: a spread element stays in place",
+            "c.ts",
+            "const A = [\n  ...base,\n  'x',\n];\n",
+            append("A", "'y'"),
+            "const A = [\n  ...base,\n  'x',\n  'y',\n];\n",
+        ),
+        (
+            "append: a spread element as the value",
+            "c.ts",
+            "const A = [...a, 'x'];\n",
+            append("A", "...b"),
+            "const A = [...a, 'x', ...b];\n",
+        ),
+        (
+            "append: after a last spread element",
+            "c.ts",
+            "const A = [\n  'x',\n  ...rest,\n];\n",
+            append("A", "'y'"),
+            "const A = [\n  'x',\n  ...rest,\n  'y',\n];\n",
+        ),
+        (
+            "append: as const",
+            "c.ts",
+            "export const A = [\n  'x',\n  'y',\n] as const;\n",
+            append("A", "'z'"),
+            "export const A = [\n  'x',\n  'y',\n  'z',\n] as const;\n",
+        ),
+        (
+            "append: satisfies",
+            "c.ts",
+            "const A = ['x'] satisfies string[];\n",
+            append("A", "'y'"),
+            "const A = ['x', 'y'] satisfies string[];\n",
+        ),
+        (
+            "append: parenthesized",
+            "c.ts",
+            "const A = (['x']);\n",
+            append("A", "'y'"),
+            "const A = (['x', 'y']);\n",
+        ),
+        (
+            "append: an angle-bracket assertion",
+            "c.ts",
+            "const A = <string[]>['x'];\n",
+            append("A", "'y'"),
+            "const A = <string[]>['x', 'y'];\n",
+        ),
+        # An array reached through object keys.
+        (
+            "append: nested key, inline",
+            "c.ts",
+            "export const X = {\n  list: ['a', 'b'],\n  port: 1,\n};\n",
+            append("X.list", "'c'"),
+            "export const X = {\n  list: ['a', 'b', 'c'],\n  port: 1,\n};\n",
+        ),
+        (
+            "append: nested key, one per line",
+            "c.js",
+            "const X = {\n  list: [\n    'a',\n    'b',\n  ],\n};\n",
+            append("X.list", "'c'"),
+            "const X = {\n  list: [\n    'a',\n    'b',\n    'c',\n  ],\n};\n",
+        ),
+        (
+            "append: two keys down",
+            "c.ts",
+            "const X = {\n  a: {\n    b: [1],\n  },\n} as const;\n",
+            append("X.a.b", "2"),
+            "const X = {\n  a: {\n    b: [1, 2],\n  },\n} as const;\n",
+        ),
+        (
+            "append: a quoted key",
+            "c.ts",
+            "const X = { 'a-b': [1] };\n",
+            append("X.'a-b'", "2"),
+            "const X = { 'a-b': [1, 2] };\n",
+        ),
+        (
+            "append: an array under an as const value",
+            "c.ts",
+            "const X = { list: ['a'] as const };\n",
+            append("X.list", "'b'"),
+            "const X = { list: ['a', 'b'] as const };\n",
+        ),
+        (
+            "add_key: next to arrays (unchanged)",
+            "c.ts",
+            "export const X = {\n  list: ['a', 'b'],\n  port: 1,\n};\n",
+            lambda a: a.add_key("X", "host", "'h'"),
+            "export const X = {\n  list: ['a', 'b'],\n  port: 1,\n  host: 'h',\n};\n",
+        ),
+        # ESLint flat config and other `export default` arrays.
+        (
+            "append: eslint flat config, 'default'",
+            "eslint.config.js",
+            flat,
+            append("default", "prettier"),
+            "export default [\n  js.configs.recommended,\n  { rules: { semi: 'error' } },\n  prettier,\n];\n",
+        ),
+        (
+            "append: export default array as const",
+            "c.ts",
+            "export default [\n  'a',\n] as const;\n",
+            append("default", "'b'"),
+            "export default [\n  'a',\n  'b',\n] as const;\n",
+        ),
+        (
+            "append: export default array, parenthesized",
+            "c.ts",
+            "export default ([1]);\n",
+            append("default", "2"),
+            "export default ([1, 2]);\n",
+        ),
+        (
+            "remove: from the eslint flat config",
+            "eslint.config.js",
+            flat,
+            remove("default", "js.configs.recommended"),
+            "export default [\n  { rules: { semi: 'error' } },\n];\n",
+        ),
+        # Elements removed.
+        (
+            "remove: first of one per line",
+            "c.ts",
+            multi,
+            remove("A", "'x'"),
+            "export const A = [\n  'y',\n];\n",
+        ),
+        (
+            "remove: last of one per line",
+            "c.ts",
+            multi,
+            remove("A", "'y'"),
+            "export const A = [\n  'x',\n];\n",
+        ),
+        (
+            "remove: last of one per line, no trailing comma",
+            "c.js",
+            "const A = [\n  'x',\n  'y'\n];\n",
+            remove("A", "'y'"),
+            "const A = [\n  'x'\n];\n",
+        ),
+        (
+            "remove: the only element",
+            "c.ts",
+            "const A = [\n  'x',\n];\n",
+            remove("A", "'x'"),
+            "const A = [];\n",
+        ),
+        (
+            "remove: the only inline element",
+            "c.ts",
+            "const A = ['x'];\n",
+            remove("A", "'x'"),
+            "const A = [];\n",
+        ),
+        (
+            "remove: inline, middle",
+            "c.tsx",
+            "const A = ['x', 'y', 'z'];\n",
+            remove("A", "'y'"),
+            "const A = ['x', 'z'];\n",
+        ),
+        (
+            "remove: inline, last",
+            "c.mts",
+            "const A = ['x', 'y', 'z'];\n",
+            remove("A", "'z'"),
+            "const A = ['x', 'y'];\n",
+        ),
+        (
+            "remove: whitespace around the match is ignored",
+            "c.ts",
+            "const A = ['x', 'y'];\n",
+            remove("A", "  'x'\n"),
+            "const A = ['y'];\n",
+        ),
+        (
+            "remove: the line goes with its comment",
+            "c.ts",
+            "const A = [\n  // header\n  'x', // the x\n  'y',\n];\n",
+            remove("A", "'x'"),
+            "const A = [\n  // header\n  'y',\n];\n",
+        ),
+        (
+            "remove: an object element",
+            "c.ts",
+            "const R = [\n  { a: 1 },\n  { b: 2 },\n];\n",
+            remove("R", "{ a: 1 }"),
+            "const R = [\n  { b: 2 },\n];\n",
+        ),
+        (
+            "remove: a spread element by its text",
+            "c.ts",
+            "const A = [\n  ...base,\n  'x',\n];\n",
+            remove("A", "...base"),
+            "const A = [\n  'x',\n];\n",
+        ),
+        (
+            "remove: as const",
+            "c.ts",
+            "const A = ['x', 'y'] as const;\n",
+            remove("A", "'y'"),
+            "const A = ['x'] as const;\n",
+        ),
+        (
+            "remove: satisfies",
+            "c.ts",
+            "const A = [\n  'x',\n  'y',\n] satisfies string[];\n",
+            remove("A", "'x'"),
+            "const A = [\n  'y',\n] satisfies string[];\n",
+        ),
+        (
+            "remove: nested key",
+            "c.ts",
+            "export const X = {\n  list: ['a', 'b'],\n  port: 1,\n};\n",
+            remove("X.list", "'a'"),
+            "export const X = {\n  list: ['b'],\n  port: 1,\n};\n",
+        ),
+        (
+            "remove: two keys down",
+            "c.js",
+            "const X = {\n  a: {\n    b: [\n      1,\n      2,\n    ],\n  },\n};\n",
+            remove("X.a.b", "1"),
+            "const X = {\n  a: {\n    b: [\n      2,\n    ],\n  },\n};\n",
+        ),
+        (
+            "remove: only the first match goes",
+            "c.ts",
+            "const A = [1, 2, 1];\n",
+            remove("A", "1"),
+            "const A = [2, 1];\n",
+        ),
+        # `export default {...}` as the target 'default'.
+        (
+            "export default object: add_key",
+            "cfg.ts",
+            "export default {\n  port: 1,\n};\n",
+            lambda a: a.add_key("default", "host", "'h'"),
+            "export default {\n  port: 1,\n  host: 'h',\n};\n",
+        ),
+        (
+            "export default object: add_key into a nested object",
+            "cfg.js",
+            "export default {\n  server: { port: 1 },\n};\n",
+            lambda a: a.add_key("default.server", "host", "'h'"),
+            "export default {\n  server: { port: 1, host: 'h' },\n};\n",
+        ),
+        (
+            "export default object: add_key, satisfies",
+            "cfg.ts",
+            "export default {\n  port: 1,\n} satisfies Config;\n",
+            lambda a: a.add_key("default", "host", "'h'"),
+            "export default {\n  port: 1,\n  host: 'h',\n} satisfies Config;\n",
+        ),
+        (
+            "export default object: add_key, as const",
+            "cfg.ts",
+            "export default { port: 1 } as const;\n",
+            lambda a: a.add_key("default", "host", "'h'"),
+            "export default { port: 1, host: 'h' } as const;\n",
+        ),
+        (
+            "export default object: add_key, parenthesized",
+            "cfg.ts",
+            "export default ({ port: 1 });\n",
+            lambda a: a.add_key("default", "host", "'h'"),
+            "export default ({ port: 1, host: 'h' });\n",
+        ),
+        (
+            "export default object: delete_key",
+            "cfg.ts",
+            "export default {\n  port: 1,\n  host: 'h',\n};\n",
+            lambda a: a.delete_key("default.port"),
+            "export default {\n  host: 'h',\n};\n",
+        ),
+        (
+            "export default object: delete_key, nested",
+            "cfg.ts",
+            "export default {\n  a: { b: 1, c: 2 },\n};\n",
+            lambda a: a.delete_key("default.a.b"),
+            "export default {\n  a: { c: 2 },\n};\n",
+        ),
+        (
+            "export default object: replace_value of a key",
+            "cfg.ts",
+            "export default {\n  port: 1,\n};\n",
+            lambda a: a.replace_value("default.port", "8080"),
+            "export default {\n  port: 8080,\n};\n",
+        ),
+        (
+            "export default object: replace_value of a nested key",
+            "cfg.js",
+            "export default {\n  a: { b: 1 },\n};\n",
+            lambda a: a.replace_value("default.a.b", "2"),
+            "export default {\n  a: { b: 2 },\n};\n",
+        ),
+        (
+            "export default object: replace_value of the whole value",
+            "cfg.ts",
+            "export default {\n  port: 1,\n};\n",
+            lambda a: a.replace_value("default", "{ port: 2 }"),
+            "export default { port: 2 };\n",
+        ),
+        (
+            "export default object: append_to_array of a key",
+            "cfg.ts",
+            "export default {\n  list: ['a'],\n};\n",
+            append("default.list", "'b'"),
+            "export default {\n  list: ['a', 'b'],\n};\n",
+        ),
+        (
+            "export default object: remove_from_array of a key",
+            "cfg.ts",
+            "export default {\n  list: ['a', 'b'],\n};\n",
+            remove("default.list", "'a'"),
+            "export default {\n  list: ['b'],\n};\n",
+        ),
+        (
+            "export default array: replace_value of the whole value",
+            "cfg.js",
+            "export default [\n  a,\n];\n",
+            lambda a: a.replace_value("default", "[b]"),
+            "export default [b];\n",
+        ),
+        # CommonJS `module.exports = ...` as the target 'module.exports'.
+        (
+            "module.exports: add_key to the root",
+            "tailwind.config.js",
+            tailwind,
+            lambda a: a.add_key("module.exports", "darkMode", "'class'"),
+            tailwind.replace("};\n", "  darkMode: 'class',\n};\n"),
+        ),
+        (
+            "module.exports: add_key to a nested object",
+            "tailwind.config.js",
+            tailwind,
+            lambda a: a.add_key(
+                "module.exports.theme.extend", "colors", "{ brand: 'red' }"
+            ),
+            tailwind.replace("extend: {}", "extend: { colors: { brand: 'red' } }"),
+        ),
+        (
+            "module.exports: delete_key",
+            "tailwind.config.js",
+            tailwind,
+            lambda a: a.delete_key("module.exports.plugins"),
+            tailwind.replace("  plugins: [],\n", ""),
+        ),
+        (
+            "module.exports: delete_key, nested",
+            "tailwind.config.js",
+            tailwind,
+            lambda a: a.delete_key("module.exports.theme.extend"),
+            tailwind.replace("    extend: {},\n", "").replace(
+                "  theme: {\n  },", "  theme: {},"
+            ),
+        ),
+        (
+            "module.exports: replace_value of a nested key",
+            "tailwind.config.js",
+            tailwind,
+            lambda a: a.replace_value("module.exports.theme.extend", "{ a: 1 }"),
+            tailwind.replace("extend: {}", "extend: { a: 1 }"),
+        ),
+        (
+            "module.exports: replace_value of the whole value",
+            "tailwind.config.js",
+            "module.exports = {\n  a: 1,\n};\n",
+            lambda a: a.replace_value("module.exports", "{ b: 2 }"),
+            "module.exports = { b: 2 };\n",
+        ),
+        (
+            "module.exports: append_to_array on content",
+            "tailwind.config.js",
+            tailwind,
+            append("module.exports.content", "'./index.html'"),
+            tailwind.replace(
+                "'./src/**/*.{js,ts}']", "'./src/**/*.{js,ts}', './index.html']"
+            ),
+        ),
+        (
+            "module.exports: append_to_array on an empty plugins array",
+            "tailwind.config.js",
+            tailwind,
+            append("module.exports.plugins", "require('@tailwindcss/forms')"),
+            tailwind.replace("plugins: []", "plugins: [require('@tailwindcss/forms')]"),
+        ),
+        (
+            "module.exports: remove_from_array on content",
+            "tailwind.config.js",
+            tailwind,
+            remove("module.exports.content", "'./src/**/*.{js,ts}'"),
+            tailwind.replace("content: ['./src/**/*.{js,ts}']", "content: []"),
+        ),
+        (
+            "module.exports: an array root",
+            "c.cjs",
+            "module.exports = [\n  'a',\n];\n",
+            append("module.exports", "'b'"),
+            "module.exports = [\n  'a',\n  'b',\n];\n",
+        ),
+        (
+            "module.exports: remove from an array root",
+            "c.cjs",
+            "module.exports = ['a', 'b'];\n",
+            remove("module.exports", "'a'"),
+            "module.exports = ['b'];\n",
+        ),
+        (
+            "module.exports: in a TS file, as const",
+            "c.ts",
+            "module.exports = {\n  a: [1],\n} as const;\n",
+            append("module.exports.a", "2"),
+            "module.exports = {\n  a: [1, 2],\n} as const;\n",
+        ),
+        (
+            "module.exports: after other statements",
+            "c.js",
+            "const path = require('path');\n\nmodule.exports = {\n  entry: [\n    './a.js',\n  ],\n};\n",
+            append("module.exports.entry", "'./b.js'"),
+            "const path = require('path');\n\nmodule.exports = {\n  entry: [\n    './a.js',\n    './b.js',\n  ],\n};\n",
+        ),
+        (
+            "a real variable named module wins over module.exports",
+            "c.js",
+            "const module = { exports: [1] };\n",
+            append("module.exports", "2"),
+            "const module = { exports: [1, 2] };\n",
+        ),
+        (
+            "a variable named module: add_key reaches into it",
+            "c.js",
+            "const module = { exports: { a: 1 } };\n",
+            lambda a: a.add_key("module.exports", "b", "2"),
+            "const module = { exports: { a: 1, b: 2 } };\n",
+        ),
+        # Line endings and indentation.
+        (
+            "append: CRLF, one per line",
+            "c.ts",
+            multi,
+            append("A", "'z'"),
+            multi_after,
+        ),
+        (
+            "remove: CRLF, one per line",
+            "c.ts",
+            multi,
+            remove("A", "'x'"),
+            "export const A = [\n  'y',\n];\n",
+        ),
+        (
+            "append: CRLF, module.exports",
+            "c.js",
+            tailwind,
+            append("module.exports.content", "'./index.html'"),
+            tailwind.replace(
+                "'./src/**/*.{js,ts}']", "'./src/**/*.{js,ts}', './index.html']"
+            ),
+        ),
+        (
+            "append: tab-indented",
+            "c.ts",
+            "const A = [\n\t'x',\n\t'y',\n];\n",
+            append("A", "'z'"),
+            "const A = [\n\t'x',\n\t'y',\n\t'z',\n];\n",
+        ),
+        (
+            "remove: tab-indented",
+            "c.ts",
+            "const A = [\n\t'x',\n\t'y',\n];\n",
+            remove("A", "'x'"),
+            "const A = [\n\t'y',\n];\n",
+        ),
+        (
+            "append: tab-indented, nested",
+            "c.js",
+            "const X = {\n\tlist: [\n\t\t'a',\n\t],\n};\n",
+            append("X.list", "'b'"),
+            "const X = {\n\tlist: [\n\t\t'a',\n\t\t'b',\n\t],\n};\n",
+        ),
+    ]
+    for label, name, source, action, expected in cases:
+        crlf = "CRLF" in label
+        result = _edit_result(name, source, action, "\r\n" if crlf else "\n")
+        _exact(label, result.replace("\r\n", "\n"), expected)
+        if crlf:
+            check(
+                f"{label}: line endings kept",
+                "ok" if result.count("\r\n") == result.count("\n") else "mixed",
+                "ok",
+            )
+
+    # Refusals leave the file as it was.
+    config = "export const X = {\n  list: ['a'],\n  port: 1,\n  name: 'n',\n  call: f(1),\n};\n"
+    refusals = [
+        (
+            "append: target not found",
+            "c.ts",
+            multi,
+            append("B", "'z'"),
+            "'B' not found as a module-level const/let/var",
+        ),
+        (
+            "append: key not found",
+            "c.ts",
+            config,
+            append("X.nope", "1"),
+            "Key 'nope' not found in X",
+        ),
+        (
+            "append: the target is an object",
+            "c.ts",
+            config,
+            append("X", "1"),
+            "'X' is an object literal, not an array",
+        ),
+        (
+            "append: the target is a number",
+            "c.ts",
+            config,
+            append("X.port", "1"),
+            "'X.port' is a number, not an array",
+        ),
+        (
+            "append: the target is a string",
+            "c.ts",
+            config,
+            append("X.name", "1"),
+            "'X.name' is a string, not an array",
+        ),
+        (
+            "append: the target is a call",
+            "c.ts",
+            config,
+            append("X.call", "1"),
+            "'X.call' is a call (f(...)), not an array",
+        ),
+        (
+            "append: a variable holding a string",
+            "c.ts",
+            "const A = 'abc';\n",
+            append("A", "1"),
+            "'A' is a string, not an array",
+        ),
+        (
+            "append: a variable holding a call",
+            "c.ts",
+            "const A = make([1]);\n",
+            append("A", "1"),
+            "'A' is a call (make(...))",
+        ),
+        (
+            "append: through an array",
+            "c.ts",
+            "const A = [{ b: [1] }];\n",
+            append("A.b", "2"),
+            "'A' is an array, not an object literal",
+        ),
+        (
+            "append: through a value that is no object",
+            "c.ts",
+            config,
+            append("X.port.deeper", "1"),
+            "'X.port' is not an object literal",
+        ),
+        (
+            "append: a value that does not parse",
+            "c.ts",
+            multi,
+            append("A", "'z'; }"),
+            "syntax",
+        ),
+        (
+            "append: an empty target",
+            "c.ts",
+            multi,
+            append("", "'z'"),
+            "target must be",
+        ),
+        (
+            "append: an array with an empty slot",
+            "c.js",
+            "const A = [1, , 3];\n",
+            append("A", "4"),
+            "empty slot",
+        ),
+        (
+            "remove: value not found",
+            "c.ts",
+            multi,
+            remove("A", "'q'"),
+            "Value ''q'' not found in array at 'A'",
+        ),
+        (
+            "remove: the quote style matters",
+            "c.ts",
+            multi,
+            remove("A", '"x"'),
+            "Value '\"x\"' not found in array at 'A'",
+        ),
+        (
+            "remove: the array is empty",
+            "c.ts",
+            "const A = [];\n",
+            remove("A", "1"),
+            "Array at 'A' is empty",
+        ),
+        (
+            "remove: target not found",
+            "c.ts",
+            multi,
+            remove("B", "1"),
+            "'B' not found as a module-level const/let/var",
+        ),
+        (
+            "remove: the target is an object",
+            "c.ts",
+            config,
+            remove("X", "1"),
+            "'X' is an object literal, not an array",
+        ),
+        (
+            "remove: the target is a number",
+            "c.ts",
+            config,
+            remove("X.port", "1"),
+            "'X.port' is a number, not an array",
+        ),
+        (
+            "append: no export default",
+            "c.ts",
+            multi,
+            append("default", "1"),
+            "'default' not found",
+        ),
+        (
+            "append: no module.exports",
+            "c.js",
+            multi,
+            append("module.exports", "1"),
+            "'module' not found",
+        ),
+        (
+            "append: export default of an object",
+            "c.ts",
+            "export default {\n  a: 1,\n};\n",
+            append("default", "1"),
+            "'default' is an object literal, not an array",
+        ),
+        (
+            "add_key: export default of an array",
+            "c.ts",
+            "export default [1];\n",
+            lambda a: a.add_key("default", "k", "1"),
+            "'default' is an array, not an object literal",
+        ),
+        (
+            "add_key: export default of a function",
+            "c.ts",
+            "export default function () {}\n",
+            lambda a: a.add_key("default", "k", "1"),
+            "'default' is a function, not an object literal",
+        ),
+        (
+            "add_key: export default of an identifier",
+            "c.ts",
+            "const config = { a: 1 };\nexport default config;\n",
+            lambda a: a.add_key("default", "k", "1"),
+            "'default' is the identifier config, not an object or array literal: target 'config' instead",
+        ),
+        # Call-wrapped configs are no targets.
+        (
+            "add_key: export default defineConfig(...)",
+            "vite.config.ts",
+            "export default defineConfig({\n  plugins: [],\n});\n",
+            lambda a: a.add_key("default", "base", "'/'"),
+            "'default' is a call (defineConfig(...)), not an object or array literal; edit inside it with your normal edit tool, or replace it whole with replace_value",
+        ),
+        (
+            "add_key: key of export default defineConfig(...)",
+            "vite.config.ts",
+            "export default defineConfig({\n  plugins: [],\n});\n",
+            lambda a: a.add_key("default.build", "x", "1"),
+            "'default' is a call (defineConfig(...)), not an object or array literal",
+        ),
+        (
+            "delete_key: export default defineConfig(...)",
+            "vite.config.ts",
+            "export default defineConfig({\n  plugins: [],\n});\n",
+            lambda a: a.delete_key("default.plugins"),
+            "'default' is a call (defineConfig(...)), not an object or array literal",
+        ),
+        (
+            "replace_value: key of export default defineConfig(...)",
+            "vite.config.ts",
+            "export default defineConfig({\n  plugins: [],\n});\n",
+            lambda a: a.replace_value("default.plugins", "[a]"),
+            "'default' is a call (defineConfig(...)), not an object or array literal",
+        ),
+        (
+            "append: array of export default defineConfig(...)",
+            "vite.config.ts",
+            "export default defineConfig({\n  plugins: [],\n});\n",
+            append("default.plugins", "a"),
+            "'default' is a call (defineConfig(...)), not an object or array literal",
+        ),
+        (
+            "add_key: module.exports = merge(...)",
+            "c.js",
+            "module.exports = merge(base, {\n  a: 1,\n});\n",
+            lambda a: a.add_key("module.exports", "b", "2"),
+            "'module.exports' is a call (merge(...)), not an object or array literal",
+        ),
+        (
+            "append: module.exports = require(...)",
+            "c.js",
+            "module.exports = require('./other');\n",
+            append("module.exports", "1"),
+            "'module.exports' is a call (require(...)), not an object or array literal",
+        ),
+        (
+            "add_key: module.exports of a string",
+            "c.js",
+            "module.exports = 'x';\n",
+            lambda a: a.add_key("module.exports", "b", "2"),
+            "'module.exports' is a string, not an object literal",
+        ),
+        # Object targets behave as before.
+        (
+            "add_key: a const that is an array is still no object",
+            "c.ts",
+            multi,
+            lambda a: a.add_key("A", "k", "1"),
+            "'A' not found as a module-level const/let/var assigned to an object literal",
+        ),
+    ]
+    for label, name, source, action, fragment in refusals:
+        _refused(label, _edit_result(name, source, action), fragment)
+
+    # Other file types keep their wording.
+    _refused(
+        "remove_from_array: Go is not supported",
+        _edit_result("r.go", "package main\n", lambda a: a.remove_from_array("a", "2")),
+        "remove_from_array is not supported for .go",
+    )
+    _refused(
+        "append_to_array: Go is not supported",
+        _edit_result("r.go", "package main\n", lambda a: a.append_to_array("a", "2")),
+        "append_to_array is not supported for .go",
+    )
+
+    # read_symbol and list_symbols of an exported default function or class.
+    fn = "export default function () {\n  return 1;\n}\n"
+    path = _write_temp("d.ts", fn)
+    app = Applier(path)
+    _exact(
+        "read_symbol('default'): an anonymous default function",
+        app.read_symbol("default"),
+        "export default function () {\n  return 1;\n}",
+    )
+    os.remove(path)
+    _exact(
+        "replace_value('default'): an anonymous default function",
+        _edit_result(
+            "d.ts", fn, lambda a: a.replace_value("default", "function () {}")
+        ),
+        "export default function () {}\n",
+    )
+
+    # A name declared twice picks the declaration the tool needs.
+    twice = "var x = [1];\nvar x = { a: 1 };\n"
+    _exact(
+        "add_key: var x declared as an array, then as an object",
+        _edit_result("c.ts", twice, lambda a: a.add_key("x", "b", "2")),
+        "var x = [1];\nvar x = { a: 1, b: 2 };\n",
+    )
+    _exact(
+        "delete_key: var x declared as an array, then as an object",
+        _edit_result("c.ts", twice, lambda a: a.delete_key("x.a")),
+        "var x = [1];\nvar x = {};\n",
+    )
+    _exact(
+        "replace_value: var x declared as an array, then as an object",
+        _edit_result("c.ts", twice, lambda a: a.replace_value("x.a", "9")),
+        "var x = [1];\nvar x = { a: 9 };\n",
+    )
+    _exact(
+        "append_to_array: var x declared as an object, then as an array",
+        _edit_result(
+            "c.ts",
+            "var x = { a: 1 };\nvar x = [2];\n",
+            lambda a: a.append_to_array("x", "9"),
+        ),
+        "var x = { a: 1 };\nvar x = [2, 9];\n",
+    )
+
+    # replace_value of a chained module.exports assignment is refused.
+    _refused(
+        "replace_value: module.exports = exports = {...}",
+        _edit_result(
+            "c.js",
+            "module.exports = exports = { a: 1 };\n",
+            lambda a: a.replace_value("module.exports", "{}"),
+        ),
+        "'module.exports' is a chained assignment",
+    )
+
+    # An empty value or one ending in a comma would write an array hole.
+    for label, value in (("empty", ""), ("blank", "   "), ("comma", "2,")):
+        for name, source in (
+            ("c.ts", "const A = [\n  1,\n];\n"),
+            ("c.ts", "const A = [];\n"),
+            ("c.js", "const A = [1];\n"),
+        ):
+            _refused(
+                f"append_to_array: {label} value in {source!r}",
+                _edit_result(name, source, append("A", value)),
+                "The value must be one array element",
+            )
+
+    # A comment between two commas hides no empty slot.
+    for action in (append("A", "4"), remove("A", "3")):
+        _refused(
+            "array with an empty slot behind a comment",
+            _edit_result("c.ts", "const A = [1, /* x */ , 3];\n", action),
+            "has an empty slot",
+        )
+
+    # Non-array values are named readably.
+    for source, target, fragment in (
+        ("const X = { s: null };\n", "X.s", "'X.s' is null, not an array"),
+        ("const X = { s: undefined };\n", "X.s", "'X.s' is undefined, not an array"),
+        ("const X = { s: true };\n", "X.s", "'X.s' is true, not an array"),
+        (
+            "const X = { s: new Set([1]) };\n",
+            "X.s",
+            "'X.s' is a new expression, not an array",
+        ),
+        (
+            "const X = { s: a ? [1] : [2] };\n",
+            "X.s",
+            "'X.s' is a ternary expression, not an array",
+        ),
+    ):
+        _refused(
+            f"append_to_array: {target} of {source.strip()}",
+            _edit_result("c.ts", source, append(target, "1")),
+            fragment,
+        )
+
+
 def test_get_signature():
     print("\n═══ get_signature ═══")
 
@@ -19169,12 +20160,12 @@ def test_remove_from_array_lines():
             _edit_result(name, source, lambda a: a.remove_from_array("a", "2"), "\r\n"),
             expected.replace("\n", "\r\n"),
         )
-    _refused(
-        "remove_from_array (js is not supported)",
+    _exact(
+        "remove_from_array (js)",
         _edit_result(
             "r.js", "const a = [1, 2];\n", lambda a: a.remove_from_array("a", "2")
         ),
-        "not supported for .js",
+        "const a = [1];\n",
     )
 
 
@@ -23398,7 +24389,7 @@ def test_python_list_append():
         ),
         "a = [\r\n    1,\r\n    2,  # two\r\n    3,\r\n]\r\n",
     )
-    # Tuples, sets and JS arrays are not lists the tool appends to.
+    # Tuples and sets are not lists the tool appends to.
     _refused(
         "py append_to_array on a tuple",
         _edit_result("k.py", "a = (1, 2)\n", lambda a: a.append_to_array("a", "3")),
@@ -23409,12 +24400,12 @@ def test_python_list_append():
         _edit_result("k.py", "a = {1, 2}\n", lambda a: a.append_to_array("a", "3")),
         "Target 'a' is a set, not a list",
     )
-    _refused(
+    _exact(
         "js append_to_array",
         _edit_result(
             "k.js", "const a = [1, 2];\n", lambda a: a.append_to_array("a", "3")
         ),
-        "append_to_array is not supported for .js",
+        "const a = [1, 2, 3];\n",
     )
     # Dict literals with comments already go through the same entry code.
     # (label, source, action, expected file text)
@@ -36154,6 +37145,7 @@ if __name__ == "__main__":
     test_feedback_jsonc_and_indent()
     test_feedback_expression_bodies()
     test_feedback_reexports()
+    test_feedback_js_arrays()
 
     # Reset all fixtures to clean state after tests
     for lang in FIXTURES:

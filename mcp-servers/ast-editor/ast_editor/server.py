@@ -256,8 +256,8 @@ ArrayTarget = Annotated[
     str,
     Field(
         description="Key path from the top level to a JSON, YAML or TOML "
-        "array ('project.dependencies'), or a Python module-level list's "
-        "name."
+        "array ('project.dependencies'), or a Python or JS/TS module-level "
+        "list's name ('X.list', 'default', 'module.exports')."
     ),
 ]
 ImportModule = Annotated[
@@ -799,7 +799,8 @@ def add_key(
             description="Parent container: its key path from the top level "
             "in a config file ('' for the root; quote a key with dots, "
             "'a.\"b.c\"'), or a Python or JS/TS module-level variable's "
-            "name, dotted into nested literals ('CONFIG.server')."
+            "name, dotted into nested literals ('CONFIG.server'); JS/TS "
+            "also 'default', 'module.exports'."
         ),
     ],
     key: Annotated[
@@ -894,11 +895,11 @@ def append_to_array(
     file_path: FilePath, target: ArrayTarget, value: LiteralValue
 ) -> str:
     """
-    Append a value to a JSON, YAML or TOML array or a Python module-level
-    list. The value follows the array's layout: an inline array stays
-    inline (`[1, 2]` becomes `[1, 2, 3]`), one element per line gets a new
-    line, and a trailing comma is kept. Comments are not elements: the
-    comma goes before them.
+    Append a value to a JSON, YAML or TOML array or a Python or JS/TS
+    module-level list. The value follows the array's layout: an inline
+    array stays inline (`[1, 2]` becomes `[1, 2, 3]`), one element per
+    line gets a new line, and a trailing comma is kept. Comments are not
+    elements: the comma goes before them.
 
     Use this when: adding a list item.
     Don't use this when: adding a key-value pair (add_key).
@@ -936,10 +937,10 @@ def remove_from_array(
 ) -> str:
     """
     Remove the first element matching value_match from a JSON, YAML or
-    TOML array or a Python module-level list. An element on a line of its
-    own goes with that line and its comment; other comments stay. The
-    trailing-comma style is kept, and removing the only element leaves
-    `[]`.
+    TOML array or a Python or JS/TS module-level list. An element on a
+    line of its own goes with that line and its comment; other comments
+    stay. The trailing-comma style is kept, and removing the only element
+    leaves `[]`.
 
     Use this when: removing one list item.
     Don't use this when: removing a whole key (delete_key).

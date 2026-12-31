@@ -32,8 +32,8 @@ Details behind the [README](./README.md). Every tool takes an absolute `file_pat
 | `add_key` | `parent_target`, `key`, `value` | Adds a key to an object, mapping, table or dict; `parent_target=""` is a config file's root. An existing key is refused. |
 | `replace_value` | `target`, `content` | Replaces a key's value. In source files it also replaces the value of a variable, constant, field or macro. |
 | `delete_key` | `target` | Deletes a key and its value. |
-| `append_to_array` | `target`, `value` | Appends to a list, array or sequence, keeping its layout. |
-| `remove_from_array` | `target`, `value_match` | Removes the first element whose source text equals `value_match`. |
+| `append_to_array` | `target`, `value` | Appends to a list, array or sequence, keeping its layout. JS/TS: an array literal (a module-level const/let/var, or an object key path such as `CONFIG.list`; `export default [...]` is `default`). |
+| `remove_from_array` | `target`, `value_match` | Removes the first element whose source text equals `value_match` (quote style counts). Also JS/TS array literals, as for `append_to_array`. |
 
 ## Targets
 
@@ -45,7 +45,7 @@ Run `list_symbols` first: every name it prints is a target, and names are case-s
 - **JS and TS:** `export function add` is `add`; an anonymous default export is `default`; `const f = (x) => {...}` is function `f`.
 - **Go:** a method is addressed by its receiver, `Cache.Get`.
 - **Config keys:** the path from the top of the file, one key per segment: `project.version`. Put a key that contains dots in double quotes: `"editor.fontSize"`, `a."b.c".d` (TOML also accepts single quotes). Keys inside YAML flow mappings and TOML inline tables are part of the path, a TOML table is named by its header (`tool.uv`), and array elements are not addressable.
-- **Python and JS/TS literals:** `CONFIG.timeout` for a module-level dict or object, nested keys continuing the path (`CONFIG.server.port`).
+- **Python and JS/TS literals:** `CONFIG.timeout` for a module-level dict or object, nested keys continuing the path (`CONFIG.server.port`). In JS/TS the same paths reach arrays for `append_to_array` and `remove_from_array` (`CONFIG.list`), and the value may carry `as const`, `satisfies T` or parentheses. `export default {...}` or `[...]` is `default` (`default.port`) and CommonJS `module.exports = {...}` or `[...]` is `module.exports` (`module.exports.theme.extend`); a real variable named `module` wins. `list_symbols` does not print `default` or `module.exports` for these (only an anonymous default function or class). A config wrapped in a call (`export default defineConfig({...})`, `module.exports = merge(a, {...})`) is not a target and is refused: use your normal edit tool, or `replace_value` on `default` or `module.exports` to replace it whole.
 - **Values** (`content`, `value`) are source text in the file's syntax: `'"2.0.0"'` for a string, `42` for a number.
 
 ## Safety nets

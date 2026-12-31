@@ -2028,6 +2028,17 @@ class Applier:
         if ext != ".py" and ext not in _JS_EXTS:
             return None
         parts = _split_key_path(target)
+        if ext in _JS_EXTS and all(parts):
+            # The whole value of `export default <value>` or
+            # `module.exports = <value>`, which no declaration names.
+            root = self._js_root(parts)
+            if root is not None and root[2] and root[1] == len(parts):
+                if root[0].type == "assignment_expression":
+                    raise ApplierError(
+                        f"'{target}' is a chained assignment (`a = b = ...`), not an "
+                        "object or array literal; use your normal edit tool"
+                    )
+                return root[0], ""
         if len(parts) < 2 or not all(parts):
             return None
         parent = ".".join(parts[:-1])
@@ -5513,11 +5524,11 @@ class Applier:
         )
         return "Update successful"
 
-    def _find_js_object_literal(self, var_name: str):
-        """Find a module-level const/let/var assigned an object literal.
-        Handles plain declarations and ones nested inside `export` statements,
-        and TS wrappers such as `{ ... } as const` or `satisfies T`.
-        Returns the `object` node or None."""
+    def _js_declared_values(self, var_name: str) -> list[Node]:
+        """The values, looked through TS wrappers (_unwrap_js_value), of the
+        module-level const/let/var declarators named `var_name`: plain
+        declarations and ones nested inside `export` statements."""
+        found: list[Node] = []
 
         def walk(parent):
             for child in parent.named_children:
@@ -5542,15 +5553,90 @@ class Applier:
                                     value = c
                                     break
                         value = self._unwrap_js_value(value)
-                        if value is not None and value.type == "object":
-                            return value
+                        if value is not None:
+                            found.append(value)
                 elif child.type == "export_statement":
-                    result = walk(child)
-                    if result is not None:
-                        return result
-            return None
+                    walk(child)
 
-        return walk(self.parser.tree.root_node)
+        walk(self.parser.tree.root_node)
+        return found
+
+    def _js_default_export(self) -> Node | None:
+        """The value of the `export default <value>;` statement, looked
+        through TS wrappers, or None."""
+        for child in self.parser.tree.root_node.named_children:
+            if child.type == "export_statement" and any(
+                c.type == "default" for c in child.children
+            ):
+                return self._unwrap_js_value(child.child_by_field_name("value"))
+        return None
+
+    def _js_module_exports(self) -> Node | None:
+        """The value of the last top-level `module.exports = <value>;`
+        statement, looked through TS wrappers, or None."""
+        found = None
+        for child in self.parser.tree.root_node.named_children:
+            if child.type != "expression_statement" or not child.named_children:
+                continue
+            assignment = child.named_children[0]
+            left = assignment.child_by_field_name("left")
+            if (
+                assignment.type == "assignment_expression"
+                and left is not None
+                and left.type == "member_expression"
+                and re.sub(r"\s+", "", self.parser.node_text(left)) == "module.exports"
+            ):
+                found = self._unwrap_js_value(assignment.child_by_field_name("right"))
+        return found
+
+    def _js_root(
+        self, parts: list[str], want: str = "object"
+    ) -> tuple[Node, int, bool] | None:
+        """
+        The value a JS/TS key path starts from, as (node, number of parts
+        naming it, whether it is no declared variable), or None. A
+        module-level const/let/var named parts[0] comes first (the first of
+        its declarations holding what the path needs: an array if `want` is
+        "array" and the path is that one name, else an object; the first
+        declaration if none does); then `export default <value>` is
+        'default', and `module.exports = <value>` is the two parts
+        'module.exports'.
+        """
+        declared = self._js_declared_values(parts[0])
+        if declared:
+            need = want if len(parts) == 1 else "object"
+            return next((v for v in declared if v.type == need), declared[0]), 1, False
+        node = None
+        if parts[0] == "default":
+            node = self._js_default_export()
+            if node is not None:
+                return node, 1, True
+        elif parts[:2] == ["module", "exports"]:
+            node = self._js_module_exports()
+            if node is not None:
+                return node, 2, True
+        return None
+
+    def _js_kind(self, node) -> str:
+        """What a JS/TS value node is, for a refusal: 'an object literal',
+        'a call (f(...))', 'a string'..."""
+        if node.type == "object":
+            return "an object literal"
+        if node.type == "array":
+            return "an array"
+        if node.type == "call_expression":
+            callee = node.child_by_field_name("function")
+            name = re.sub(r"\s+", " ", self.parser.node_text(callee)) if callee else ""
+            return f"a call ({name[:40]}(...))"
+        if node.type == "identifier":
+            return f"the identifier {self.parser.node_text(node)}"
+        if node.type in ("function_expression", "arrow_function"):
+            return "a function"
+        if node.type in ("null", "undefined", "true", "false"):
+            return node.type
+        kind = node.type.replace("_", " ")
+        article = "an" if kind[:1] in "aeiou" and not kind.startswith("unary") else "a"
+        return f"{article} {kind}"
 
     def _unwrap_js_value(self, node):
         """Look through parentheses and TS `as` / `satisfies` / `<T>` / `!`
@@ -5602,17 +5688,60 @@ class Applier:
 
     def _resolve_js_object(self, parts: list[str]):
         """
-        Return the JS/TS object literal a key path names: parts[0] is a
-        module-level const/let/var (see _find_js_object_literal), and each
-        further part a key whose value is a nested object literal.
+        Return the JS/TS object literal a key path names (_resolve_js_literal).
         """
-        obj_node = self._find_js_object_literal(parts[0])
-        if obj_node is None:
-            raise ApplierError(
-                f"'{parts[0]}' not found as a module-level const/let/var assigned to an object literal"
+        return self._resolve_js_literal(parts, "object")
+
+    def _resolve_js_literal(self, parts: list[str], want: str):
+        """
+        Return the JS/TS object literal (want "object") or array literal
+        (want "array") a key path names: parts[0] starts from a module-level
+        const/let/var, or is 'default' (`export default <value>`) or the
+        pair 'module', 'exports' (`module.exports = <value>`), see
+        _js_root; each further part is a key whose value is a nested object
+        literal, or for the last part of an array path, the array. Anything
+        else is refused with ApplierError saying what the value is, a call
+        (`export default defineConfig({...})`) included: no tool reaches
+        into its argument.
+        """
+        found = self._js_root(parts, want)
+        if found is None:
+            what = (
+                "an object literal"
+                if want == "object"
+                else "an array or object literal"
             )
-        for i in range(1, len(parts)):
-            entry = self._find_js_entry(obj_node, parts[i])
+            hint = ""
+            if parts[0] == "default":
+                hint = " (`export default <value>;` is 'default')"
+            elif parts[0] == "module":
+                hint = " (`module.exports = <value>;` is 'module.exports')"
+            raise ApplierError(
+                f"'{parts[0]}' not found as a module-level const/let/var assigned to {what}{hint}"
+            )
+        node, used, special = found
+        final = want if used == len(parts) else "object"
+        if node.type != final:
+            if not special and want == "object":
+                raise ApplierError(
+                    f"'{parts[0]}' not found as a module-level const/let/var assigned to an object literal"
+                )
+            name = ".".join(parts[:used])
+            kind = self._js_kind(node)
+            if node.type == "call_expression":
+                raise ApplierError(
+                    f"'{name}' is {kind}, not an object or array literal; edit inside it "
+                    "with your normal edit tool, or replace it whole with replace_value"
+                )
+            if node.type == "identifier" and special:
+                raise ApplierError(
+                    f"'{name}' is {kind}, not an object or array literal: "
+                    f"target '{self.parser.node_text(node)}' instead"
+                )
+            wanted = "an array" if final == "array" else "an object literal"
+            raise ApplierError(f"'{name}' is {kind}, not {wanted}")
+        for i in range(used, len(parts)):
+            entry = self._find_js_entry(node, parts[i])
             if entry is None:
                 raise ApplierError(
                     f"Key '{parts[i]}' not found in {'.'.join(parts[:i])}"
@@ -5620,12 +5749,19 @@ class Applier:
             value = None
             if entry.type == "pair":
                 value = self._unwrap_js_value(entry.child_by_field_name("value"))
-            if value is None or value.type != "object":
-                raise ApplierError(
-                    f"'{'.'.join(parts[: i + 1])}' is not an object literal"
-                )
-            obj_node = value
-        return obj_node
+            path = ".".join(parts[: i + 1])
+            if i == len(parts) - 1 and want == "array":
+                if value is None or value.type != "array":
+                    kind = (
+                        self._js_kind(value)
+                        if value is not None
+                        else f"a {entry.type.replace('_', ' ')}"
+                    )
+                    raise ApplierError(f"'{path}' is {kind}, not an array")
+            elif value is None or value.type != "object":
+                raise ApplierError(f"'{path}' is not an object literal")
+            node = value
+        return node
 
     def _js_key_source(self, key: str) -> str:
         """
@@ -5682,6 +5818,25 @@ class Applier:
             value = _trim_breaks(value)
         if ext == ".py":
             return self.append_to_list(target, value)
+        if ext in _JS_EXTS:
+            # JS parses `[1, , 2]` and `[1, 2,,]`, so a blank value or one
+            # ending in a comma would be written as an empty slot.
+            if not value.strip() or value.rstrip().endswith(","):
+                raise ApplierError(
+                    "The value must be one array element, not empty and without a "
+                    "trailing comma: append_to_array adds the commas itself"
+                )
+            arr = self._js_array(target)
+            self._insert_entry(
+                arr,
+                [c for c in arr.named_children if "comment" not in c.type],
+                value,
+                expand_empty=False,
+                empty_trailing_comma=True,
+                default_unit="  ",
+                pad_empty=False,
+            )
+            return "Update successful"
 
         root = self.parser.tree.root_node
         if ext == ".json":
@@ -5712,6 +5867,30 @@ class Applier:
             pad_empty=False,
         )
         return "Update successful"
+
+    def _js_array(self, target: str):
+        """The array literal that a JS/TS key path names (_resolve_js_literal)
+        for append_to_array and remove_from_array. An array with an empty
+        slot (`[1, , 3]`) is refused: its commas are no separators."""
+        parts = _split_key_path(target)
+        if not all(parts):
+            raise ApplierError(
+                "For JS/TS arrays, target must be a module-level const/let/var array, "
+                "'default' or 'module.exports', dotted into nested object keys "
+                f"(e.g. 'A' or 'CONFIG.list'), got '{target}'"
+            )
+        arr = self._resolve_js_literal(parts, "array")
+        # A comment between two commas (`[1, /* x */ , 3]`) hides no slot.
+        kinds = [c.type for c in arr.children if "comment" not in c.type]
+        if any(
+            kind == "," and before in ("[", ",")
+            for before, kind in itertools.pairwise(kinds)
+        ):
+            raise ApplierError(
+                f"The array at '{target}' has an empty slot (`[a, , b]`); "
+                "edit it with your normal edit tool"
+            )
+        return arr
 
     def _append_yaml_block_item(self, seq, value: str) -> str:
         """Add `- value` after the last item of a YAML block sequence, at its
@@ -5777,6 +5956,10 @@ class Applier:
                     f"Value '{value_match}' not found in array at '{target}'"
                 )
             self._delete_entry(arr_node, elements, idx)
+
+        if ext in _JS_EXTS:
+            _remove_element(self._js_array(target))
+            return "Update successful"
 
         if ext == ".json":
             arr = self.parser._search_json_dotted(root, target)
