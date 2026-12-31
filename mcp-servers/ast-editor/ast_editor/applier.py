@@ -20,6 +20,7 @@ from ast_editor.parser import (
     TS_EXTS,
     ApplierError,
     Candidate,
+    ConfigWalk,
     Target,
     TreeSitterParser,
     c_name,
@@ -313,6 +314,8 @@ def _json_syntax_error(source: bytes) -> ValueError | None:
 
 _JS_EXTS = JS_EXTS
 _CONFIG_EXTS = (".json", ".yml", ".yaml", ".toml")
+# The most lines list_symbols prints for a config file.
+_CONFIG_LIST_LIMIT = 300
 
 # Comments and the whitespace after them at the start of some JS/TS text. A
 # block comment ends at its first `*/` (unrolled, so a run of comments splits
@@ -1854,11 +1857,13 @@ class Applier:
 
     def replace_value(self, target: str, content: str) -> str:
         """
-        Replace the value of `target`: a config key's value, a Python dict
-        or JS/TS object entry's (_find_entry_value), a closure in an object
-        or composite literal, or the value of a source file's variable,
-        constant or field, which a name declared without one gets
-        (_declared_value).
+        Replace the value of `target`: a config key's value (or an array
+        element's: an integer segment is an index, see config_segments), a
+        Python dict or JS/TS object entry's (_find_entry_value), a closure
+        in an object or composite literal, or the value of a source file's
+        variable, constant or field, which a name declared without one gets
+        (_declared_value). A YAML sequence item's lines after its first
+        hang under the text after its `- ` (_indent_after_dash).
         """
         node = self.parser.find_node_by_name(target)
         prefix = ""
@@ -1873,10 +1878,12 @@ class Applier:
         if not node and self.parser.ext in (".yml", ".yaml"):
             # A key written with no value (`key:`) has no value node.
             pair = self.parser.find_yaml_pair(self.parser.tree.root_node, target)
+            if pair is not None and pair.type == "block_sequence_item":
+                return self._fill_yaml_item(pair, content)
             if pair is not None:
                 return self._fill_yaml_value(pair, content.lstrip("\n"))
         if not node:
-            raise ApplierError(f"Target '{target}' not found")
+            raise self._config_missing(target, f"Target '{target}' not found")
 
         # Strip a leading newline from content. replace_value substitutes the
         # AST value node, which starts AT the value character itself (not at
@@ -1896,10 +1903,12 @@ class Applier:
         # item. Snap to whole-line boundaries and reindent against the
         # existing column of the first `-`.
         ext = self.parser.ext
+        item = False
         if ext in (".yml", ".yaml"):
             content = _yaml_value_text(content)
             resolved = self._resolve_yaml_value(node)
             pair = self.parser.find_yaml_pair(self.parser.tree.root_node, target)
+            item = pair is not None and pair.type == "block_sequence_item"
             if (
                 pair is not None
                 and pair.type == "block_mapping_pair"
@@ -1931,7 +1940,7 @@ class Applier:
                 ):
                     # Its anchor and tag stay on the key's line.
                     return self._fill_yaml_value(pair, content, node)
-            if resolved is not None and resolved.type == "block_sequence":
+            if resolved is not None and resolved.type == "block_sequence" and not item:
                 return self._replace_yaml_block_sequence(resolved, content)
 
         source_bytes = self.parser.source_bytes
@@ -1949,10 +1958,31 @@ class Applier:
         content = self._indent_continuation(
             content, self._get_indent(self.lines[source_bytes.count(b"\n", 0, start)])
         )
+        if item:
+            # An item's lines hang under the text after its `- `.
+            content = self._indent_after_dash(content, self._column(start))
         content_bytes = (prefix + content).encode("utf-8")
 
         new_bytes = source_bytes[:start] + content_bytes + source_bytes[end:]
         self._write_bytes(new_bytes)
+        return "Update successful"
+
+    def _indent_after_dash(self, content: str, column: int) -> str:
+        """`content`, the new value of a YAML sequence item whose text starts
+        at `column`, with the lines after its first indented to that column,
+        under the text that follows the item's `- `."""
+        first, *rest = _content_lines(content) or [""]
+        return "\n".join([first, *(" " * column + ln if ln else ln for ln in rest)])
+
+    def _fill_yaml_item(self, item, content: str) -> str:
+        """Give a YAML sequence item written with no value (`-`) the value
+        `content`, after its dash, its later lines under it."""
+        src = self.parser.source_bytes
+        dash = item.start_byte + 1
+        # The text starts two columns after the dash (the dash may end its line).
+        column = self._column(item.start_byte) + 2
+        text = " " + self._indent_after_dash(_yaml_value_text(content), column)
+        self._write_bytes(src[:dash] + text.encode("utf-8") + src[dash:])
         return "Update successful"
 
     def _yaml_keep_properties(
@@ -2995,6 +3025,16 @@ class Applier:
             else:
                 start_line -= before
         return start_line, end_line
+
+    def _content_row(self, end: int, node) -> int:
+        """The line that the content of `node` ends on, `end` the byte it
+        ends at (a content that ends with its line break ends on the line
+        before)."""
+        src = self.parser.source_bytes
+        row = src.count(b"\n", 0, end)
+        if end > node.start_byte and src[end - 1 : end] == b"\n":
+            row -= 1
+        return max(row, node.start_point[0])
 
     @staticmethod
     def _last_row(node) -> int:
@@ -4826,9 +4866,10 @@ class Applier:
     def _add_key_json(self, parent_target: str, key: str, value: str) -> str:
         parent = self._find_json_object_at_path(parent_target)
         if parent is None:
-            raise ApplierError(
-                f"JSON object at '{parent_target or '<root>'}' not found"
-            )
+            fallback = f"JSON object at '{parent_target or '<root>'}' not found"
+            if not parent_target:
+                raise ApplierError(fallback)
+            raise self._config_missing(parent_target, fallback)
 
         # The key is quoted (and escaped) here; one passed already quoted is
         # used as given.
@@ -4881,8 +4922,10 @@ class Applier:
         if parent_target:
             pair = self.parser.find_yaml_pair(root, parent_target)
             if pair is None:
-                raise ApplierError(f"YAML key '{parent_target}' not found")
-            content = pair.child_by_field_name("value")
+                raise self._config_missing(
+                    parent_target, f"YAML key '{parent_target}' not found"
+                )
+            content = self.parser.yaml_entry_value(pair)
         else:
             # The first document with content: a stream may start with an
             # empty one (`---` straight after `---`).
@@ -4909,7 +4952,10 @@ class Applier:
                     None,
                 )
         mapping = self.parser.yaml_mapping(content)
-        if content is not None and mapping is None:
+        if mapping is None and (
+            content is not None
+            or (pair is not None and pair.type == "block_sequence_item")
+        ):
             where = f"value at '{parent_target}'" if parent_target else "document root"
             raise ApplierError(
                 f"YAML {where} is not a mapping (only a mapping, `{{}}` or a key "
@@ -4945,6 +4991,10 @@ class Applier:
         if mapping is not None:
             last_pair = entries[-1]
             indent = self._get_indent(self.lines[last_pair.start_point[0]])
+            if not self._starts_line(last_pair.start_byte):
+                # The only entry of a list item's mapping (`- a: 1`) is on its
+                # dash's line: the new one goes under it, not under the dash.
+                indent = " " * self._column(last_pair.start_byte)
             insert_line = last_pair.end_point[0] + 1
         elif pair is not None:
             # `parent:` with no value: its new mapping goes below it, deeper
@@ -5262,18 +5312,15 @@ class Applier:
             n = min(len(have), len(new))
             if have[:n] == new[:n]:
                 return True
-        parent = toml_key_names(parent_target) if parent_target else []
+        parent = (
+            self.parser.toml_resolve(root, toml_key_names(parent_target))
+            if parent_target
+            else []
+        )
         full = parent + new
-        for node in root.named_children:
-            if node.type not in ("table", "table_array_element"):
-                continue
-            h = self.parser.toml_header_names(node)
+        for _, h in self.parser.toml_layout(root)[0]:
             # Headers of the parent table and its ancestors do not count.
-            if (
-                h is not None
-                and len(h) > len(parent)
-                and (h[: len(full)] == full or full[: len(h)] == h)
-            ):
+            if len(h) > len(parent) and (h[: len(full)] == full or full[: len(h)] == h):
                 return True
         return False
 
@@ -5281,9 +5328,12 @@ class Applier:
         """
         Add `key = value` to a TOML table: the root (parent_target ''), a
         [table] whose header spells the path (TreeSitterParser.toml_table:
-        [a."b.c"] is 'a."b.c"'), or an inline table (`t = { a = 1 }` or
+        [a."b.c"] is 'a."b.c"', and an [[array]] element is 'items.1'), or
+        an inline table (`t = { a = 1 }` or
         `{}`, nested ones too) that parent_target names as a key path
         (toml_pair), which gets the entry inline as _insert_entry writes it.
+        A table that exists only through its subtables is the business of
+        _add_key_toml_implicit.
         The key is quoted only when it is not a bare key (_toml_key_source).
         """
         root = self.parser.tree.root_node
@@ -5298,7 +5348,7 @@ class Applier:
             if table is None:
                 inline = self.parser._search_toml_dotted(root, parent_target)
                 if inline is None:
-                    raise ApplierError(f"TOML table '[{parent_target}]' not found")
+                    return self._add_key_toml_implicit(parent_target, key_text, value)
                 if inline.type != "inline_table":
                     raise ApplierError(
                         f"TOML value at '{parent_target}' is not a table"
@@ -5346,6 +5396,73 @@ class Applier:
         self.lines = self.lines[:insert_line] + [new_line] + self.lines[insert_line:]
         return self._save()
 
+    def _add_key_toml_implicit(
+        self, parent_target: str, key_text: str, value: str
+    ) -> str:
+        """
+        add_key to a TOML table that has no header of its own but exists
+        through its subtables (`tool` when only [tool.uv] does). An inline
+        table value becomes a [parent.key] table after the last subtable,
+        its entries on lines of their own (nested inline values stay
+        inline); any other value goes in a new [parent] table placed
+        directly before the first subtable (above the comment lines that
+        belong to it). Raises ApplierError when nothing is below
+        parent_target, for an array of tables (which takes an element, as
+        'items.1') and for a key that is already defined.
+        """
+        root = self.parser.tree.root_node
+        group = self.parser.toml_table_group(root, parent_target)
+        if not group:
+            raise self._config_missing(
+                parent_target, f"TOML table '[{parent_target}]' not found"
+            )
+        want = self.parser.toml_resolve(root, toml_key_names(parent_target))
+        arrays = self.parser.toml_layout(root)[1]
+        if tuple(want) in arrays:
+            raise ApplierError(
+                f"'{parent_target}' is an array of tables: name one of its "
+                f"{arrays[tuple(want)]} elements ('{parent_target}.0') to add the key to."
+            )
+        new = want + toml_key_names(key_text)
+        taken = self._toml_key_taken(root, parent_target, [], key_text) or any(
+            names[: min(len(names), len(new))] == new[: min(len(names), len(new))]
+            for names, _ in self.parser._toml_pairs(root)
+            if len(names) > len(want) and names[: len(want)] == want
+        )
+        if taken:
+            raise self._duplicate_key(
+                key_text, parent_target, f"{parent_target}.{key_text}"
+            )
+        # The path as a header spells it: without the index of an array
+        # element, a name that is not a bare key quoted.
+        header = ".".join(
+            name
+            if re.fullmatch(r"[A-Za-z0-9_-]+", name)
+            else json.dumps(name, ensure_ascii=False).replace("\x7f", "\\u007f")
+            for i, name in enumerate(want)
+            if tuple(want[:i]) not in arrays
+        )
+        entries = self.parser.toml_inline_entries(value)
+        if entries is not None:
+            row = self.parser.toml_table_spans(root, group[-1:])[0][1] + 1
+            block = ["", f"[{header}.{key_text}]"]
+            for entry in entries:
+                block.extend(entry.split("\n"))
+            # The next header does not follow the new table's lines directly.
+            if row < len(self.lines) and self.lines[row].strip():
+                block.append("")
+        else:
+            row = self.parser.toml_table_spans(root, group[:1])[0][0]
+            block = [
+                f"[{header}]",
+                f"{key_text} = {self._indent_continuation(value, '')}",
+                "",
+            ]
+            if row > 0 and self.lines[row - 1].strip():
+                block.insert(0, "")
+        self.lines = self.lines[:row] + block + self.lines[row:]
+        return self._save()
+
     def _toml_key_source(self, key: str) -> str:
         """
         A key as written in TOML. Dots separate the parts of a dotted key
@@ -5381,7 +5498,8 @@ class Applier:
         """
         Add a new key-value pair inside a container:
           - JSON objects / YAML mappings / TOML tables (via dotted path to
-            parent, from the top level), including YAML flow mappings and
+            parent, from the top level, through array indexes too:
+            'profiles.0'), including YAML flow mappings and
             keys with no value and TOML inline tables (see _add_key_yaml,
             _add_key_toml)
           - Python dict literals (parent_target is the variable name, e.g.
@@ -5408,17 +5526,82 @@ class Applier:
             return self._add_key_js(parent_target, key, value)
         raise ApplierError(f"add_key is not supported for {ext}")
 
+    def _config_missing(self, target: str, fallback: str) -> ApplierError:
+        """The error for a config key path that finds nothing: what
+        TreeSitterParser.config_miss says is wrong with the path, else
+        `fallback`."""
+        return ApplierError(self.parser.config_miss(target) or fallback)
+
+    def _delete_yaml_item(self, seq, item) -> str:
+        """Delete an item of a YAML block sequence with all its lines. The
+        only item leaves `[]` after the key (_empty_yaml_sequence)."""
+        items = self.parser.yaml_items(seq)
+        if not self._starts_line(item.start_byte):
+            return self._delete_yaml_inline_start(items, items.index(item), "[]")
+        start_line = item.start_point[0]
+        # The comment lines after its content belong to what follows it.
+        end_line = self._content_row(_yaml_content_end(item), item) + 1
+        if len(items) == 1:
+            return self._empty_yaml_sequence(seq, start_line, end_line)
+        self.lines = self.lines[:start_line] + self.lines[end_line:]
+        return self._save()
+
+    def _delete_yaml_first_pair(self, mapping, pair) -> str:
+        """Delete the first entry of a YAML block mapping that starts on the
+        line of its parent's `-` (`- a: 1`). The only entry leaves `{}`."""
+        entries = self.parser.yaml_entries(mapping)
+        return self._delete_yaml_inline_start(entries, entries.index(pair), "{}")
+
+    def _before_comment_lines(self, end: int, stop: int) -> int:
+        """The byte to cut the text from `end` (the end of what is deleted) up
+        to `stop` (the start of what moves up): the first comment line that
+        follows the deleted content, which stays, else `stop`."""
+        src = self.parser.source_bytes
+        pos = src.find(b"\n", end, stop)
+        while pos != -1:
+            line_start = pos + 1
+            body = src[line_start:stop].lstrip(b" \t")
+            at = stop - len(body)
+            if body.startswith(b"#"):
+                return at
+            if not body.startswith((b"\n", b"\r")):
+                break
+            pos = src.find(b"\n", line_start, stop)
+        return stop
+
+    def _delete_yaml_inline_start(self, nodes: list[Node], idx: int, empty: str) -> str:
+        """Delete nodes[idx], an item or entry of a YAML block collection
+        that starts on a line that something else started (the `- ` of its
+        parent's item): the next one moves up into its place, as `- b: 2`
+        for `- a: 1` with `b: 2` below it. With no next one the node becomes
+        `empty` (`[]` or `{}`), so the item stays."""
+        src = self.parser.source_bytes
+        node = nodes[idx]
+        end = max(min(node.end_byte, _yaml_content_end(node)), node.start_byte)
+        if idx + 1 < len(nodes):
+            end, text = self._before_comment_lines(end, nodes[idx + 1].start_byte), b""
+        else:
+            while end > node.start_byte and src[end - 1 : end] in (b" ", b"\t", b"\n"):
+                end -= 1
+            text = empty.encode("utf-8")
+        self._write_bytes(src[: node.start_byte] + text + src[end:])
+        return "Update successful"
+
     def _find_config_pair_by_path(self, dotted_path: str):
         """The key-value pair at a JSON/YAML/TOML key path (also inside a
-        YAML flow mapping or TOML inline table), or None. In YAML that is
-        the entry itself, so a key with no value (`key:`, `{key}`) is found
-        too."""
+        YAML flow mapping or TOML inline table), or None; for a path that
+        ends in an index, the array element itself (a JSON or TOML value, a
+        YAML sequence item). In YAML that is the entry itself, so a key with
+        no value (`key:`, `{key}`) is found too."""
         root = self.parser.tree.root_node
         ext = self.parser.ext
         if ext == ".json":
             value_node = self.parser._search_json_dotted(root, dotted_path)
-            if value_node and value_node.parent and value_node.parent.type == "pair":
-                return value_node.parent
+            parent = value_node.parent if value_node else None
+            if parent is not None and parent.type == "pair":
+                return parent
+            if parent is not None and parent.type == "array":
+                return value_node
         elif ext in (".yml", ".yaml"):
             return self.parser.find_yaml_pair(root, dotted_path)
         elif ext == ".toml":
@@ -5429,7 +5612,13 @@ class Applier:
         """
         Delete a key-value pair from a container:
           - JSON / YAML / TOML config files (key path from the top level,
-            into YAML flow mappings and TOML inline tables too).
+            into YAML flow mappings and TOML inline tables too). A TOML
+            [table] goes with its subtables, comment lines right above
+            its header and the [[array]] elements it holds
+            (_delete_toml_tables), and so does an [[array]] of tables or
+            one element of it ('items.1'). A path that ends in an index
+            ('profiles.0') deletes that array element: a YAML block item
+            goes with all its lines (the only one leaves `[]`).
           - Python module-level dict literals (target is 'DictName' + '.' + key-literal,
             e.g. 'CONFIG."foo"').
           - JS / TS module-level const/let/var object literals (target is
@@ -5461,16 +5650,35 @@ class Applier:
             )
 
         pair = self._find_config_pair_by_path(target)
+        if pair is None and ext == ".toml":
+            return self._delete_toml_tables(target)
         if pair is None:
-            raise ApplierError(f"Key '{target}' not found in {self.filepath}")
+            raise self._config_missing(
+                target, f"Key '{target}' not found in {self.filepath}"
+            )
 
-        # JSON objects, YAML flow mappings and TOML inline tables are cut
-        # like brace-delimited literals, keeping the inline style.
+        # JSON objects and arrays, YAML flow mappings and sequences, TOML
+        # inline tables and arrays are cut like bracket-delimited literals,
+        # keeping the inline style.
         parent = pair.parent
         assert parent is not None  # a config pair always sits in a container
-        if ext == ".json" or parent.type in ("flow_mapping", "inline_table"):
+        if parent.type == "block_sequence":
+            return self._delete_yaml_item(parent, pair)
+        if parent.type == "block_mapping" and not self._starts_line(pair.start_byte):
+            return self._delete_yaml_first_pair(parent, pair)
+        if parent.type in (
+            "object",
+            "array",
+            "flow_mapping",
+            "flow_sequence",
+            "inline_table",
+        ):
             if parent.type == "flow_mapping":
                 entries = self.parser.yaml_entries(parent)
+            elif parent.type == "flow_sequence":
+                entries = self.parser.yaml_items(parent)
+            elif parent.type == "array":
+                entries = self.parser.array_elements(parent)
             else:
                 entries = [c for c in parent.named_children if c.type == "pair"]
             self._delete_entry(parent, entries, entries.index(pair))
@@ -5481,6 +5689,104 @@ class Applier:
         end_line = pair.end_point[0] + 1
         self.lines = self.lines[:start_line] + self.lines[end_line:]
         return self._save()
+
+    def _delete_toml_tables(self, target: str) -> str:
+        """
+        Delete the TOML tables that `target` names (toml_table_group): a
+        [table] with its subtables, a parent that exists only through its
+        subtables, an array of tables or one of its elements ('items.1'),
+        each with the comment lines right above its header (a comment set
+        apart by a blank line stays) and through its last line of content
+        and the comment lines that follow it, a commented-out key for one
+        (toml_table_spans; those right above the next header are its own).
+        The blank lines around each cut are kept tidy (_cut_rows). Refused
+        when dotted keys outside these tables also define the table
+        (`a.b = 1` beside [a.c]), which would leave it half deleted.
+        """
+        root = self.parser.tree.root_node
+        nodes = self.parser.toml_table_group(root, target)
+        if not nodes:
+            raise self._config_missing(
+                target, f"Key '{target}' not found in {self.filepath}"
+            )
+        want = self.parser.toml_resolve(root, toml_key_names(target))
+        starts = [n.start_byte for n in nodes]
+
+        def inside(pair: Node) -> bool:
+            i = bisect.bisect_right(starts, pair.start_byte) - 1
+            return i >= 0 and pair.start_byte < nodes[i].end_byte
+
+        for names, pair in self.parser._toml_pairs(root):
+            if (
+                len(names) > len(want)
+                and names[: len(want)] == want
+                and not inside(pair)
+            ):
+                key = self.parser.node_text(pair.children[0])
+                raise ApplierError(
+                    f"'{target}' is also defined by the dotted key '{key}' outside "
+                    "its tables: delete that key first."
+                )
+        self._cut_rows(self.parser.toml_table_spans(root, nodes))
+        return self._save()
+
+    def _cut_rows(self, cuts: list[tuple[int, int]]) -> None:
+        """Remove the rows of each (first, last) span of cuts (in document
+        order, last row included) in one pass, and keep the blank lines
+        around the cuts tidy: none left at the start or end of the file, and
+        a single gap where a cut joins two parts (the blank lines above the
+        cut stay if there are any, else those below)."""
+        kept: list[list[str]] = []
+        row = 0
+        for first, last in cuts:
+            kept.append(self.lines[row:first])
+            row = last + 1
+        kept.append(self.lines[row:])
+        # Whether any later part has text, for the cut that ends the file.
+        text_after = [False] * len(kept)
+        for i in range(len(kept) - 2, -1, -1):
+            text_after[i] = text_after[i + 1] or any(
+                line.strip() for line in kept[i + 1]
+            )
+        out: list[str] = list(kept[0])
+        has_text = any(line.strip() for line in out)
+        for i, part in enumerate(kept[1:]):
+            if not has_text:
+                out = []
+                start = 0
+                while start < len(part) and not part[start].strip():
+                    start += 1
+                part = part[start:]
+            elif not text_after[i]:
+                part = []
+                while not out[-1].strip():
+                    out.pop()
+            elif not out[-1].strip():
+                start = 0
+                while start < len(part) and not part[start].strip():
+                    start += 1
+                part = part[start:]
+            out.extend(part)
+            has_text = has_text or any(line.strip() for line in part)
+        self.lines = out
+
+    def _toml_tables_text(self, nodes: list[Node]) -> str:
+        """The source text of the TOML tables whose header nodes are given
+        (toml_table_group), each from its header through its last line of
+        content (toml_table_spans). Tables that follow each other in the
+        file are read as written, with what is between them; a table apart
+        from the others follows after a blank line."""
+        root = self.parser.tree.root_node
+        headers = [n for n, _ in self.parser.toml_layout(root)[0]]
+        order = {n.start_byte: i for i, n in enumerate(headers)}
+        ends = [last for _, last in self.parser.toml_table_spans(root, nodes)]
+        runs: list[tuple[int, int]] = []
+        for i, node in enumerate(nodes):
+            if i and order[node.start_byte] == order[nodes[i - 1].start_byte] + 1:
+                runs[-1] = (runs[-1][0], ends[i])
+            else:
+                runs.append((node.start_point[0], ends[i]))
+        return "\n\n".join("\n".join(self.lines[a : b + 1]) for a, b in runs)
 
     def _delete_key_js(self, target: str) -> str:
         """Delete a key from a JS/TS object literal assigned at module level.
@@ -5806,10 +6112,11 @@ class Applier:
         """
         Append a value to an array/list:
           - JSON arrays, TOML arrays and YAML flow sequences (via the key
-            path to the array), in the array's layout as _insert_entry
-            writes it: an inline array stays inline (`[1, 2, 3]`; an empty
-            one becomes `[3]`), one with an element per line gets a new line
-            at the elements' indentation, and a trailing comma is kept.
+            path to the array, which may go through indexes), in the
+            array's layout as _insert_entry writes it: an inline array stays
+            inline (`[1, 2, 3]`; an empty one becomes `[3]`), one with an
+            element per line gets a new line at the elements' indentation,
+            and a trailing comma is kept.
           - YAML block sequences: a `- value` item after the last one.
           - Python module-level list literals (target is the variable name)
         """
@@ -5842,16 +6149,22 @@ class Applier:
         if ext == ".json":
             arr = self.parser._search_json_dotted(root, target)
             if arr is None or arr.type != "array":
-                raise ApplierError(f"JSON array at '{target}' not found")
+                raise self._config_missing(
+                    target, f"JSON array at '{target}' not found"
+                )
         elif ext == ".toml":
             arr = self.parser._search_toml_dotted(root, target)
             if arr is None or arr.type != "array":
-                raise ApplierError(f"TOML array at '{target}' not found")
+                raise self._config_missing(
+                    target, f"TOML array at '{target}' not found"
+                )
         elif ext in (".yml", ".yaml"):
             value_node = self.parser._search_yaml_dotted(root, target)
             arr = self._resolve_yaml_value(value_node)
             if arr is None or arr.type not in ("block_sequence", "flow_sequence"):
-                raise ApplierError(f"YAML sequence at '{target}' not found")
+                raise self._config_missing(
+                    target, f"YAML sequence at '{target}' not found"
+                )
             if arr.type == "block_sequence":
                 return self._append_yaml_block_item(arr, value)
         else:
@@ -5903,7 +6216,9 @@ class Applier:
                 "Cannot append to empty YAML block sequence (unsupported in v1)"
             )
         last = items[-1]
-        indent = self._get_indent(self.lines[last.start_point[0]])
+        # Not the line's indentation when the item shares it with the `- `
+        # of the item it is in (`- - a`).
+        indent = " " * self._column(last.start_byte)
         insert_line = last.end_point[0] + 1
         # Leading line breaks would leave `-` alone on its line, with the
         # value below it: `\n- x` would nest a sequence past the check below.
@@ -5964,14 +6279,18 @@ class Applier:
         if ext == ".json":
             arr = self.parser._search_json_dotted(root, target)
             if arr is None or arr.type != "array":
-                raise ApplierError(f"JSON array at '{target}' not found")
+                raise self._config_missing(
+                    target, f"JSON array at '{target}' not found"
+                )
             _remove_element(arr)
             return "Update successful"
 
         if ext == ".toml":
             arr = self.parser._search_toml_dotted(root, target)
             if arr is None or arr.type != "array":
-                raise ApplierError(f"TOML array at '{target}' not found")
+                raise self._config_missing(
+                    target, f"TOML array at '{target}' not found"
+                )
             _remove_element(arr)
             return "Update successful"
 
@@ -5982,7 +6301,9 @@ class Applier:
                 "block_sequence",
                 "flow_sequence",
             ):
-                raise ApplierError(f"YAML sequence at '{target}' not found")
+                raise self._config_missing(
+                    target, f"YAML sequence at '{target}' not found"
+                )
             if collection.type == "flow_sequence":
                 _remove_element(collection)
                 return "Update successful"
@@ -5999,15 +6320,7 @@ class Applier:
                 raise ApplierError(
                     f"Value '{value_match}' not found in YAML sequence at '{target}'"
                 )
-            start_line = items[match_idx].start_point[0]
-            end_line = self._last_row(items[match_idx]) + 1
-            if len(items) == 1:
-                # The only item: the sequence becomes an empty flow sequence
-                # after its key's `:` (or its anchor or tag), as a value of
-                # its own (no value would be null).
-                return self._empty_yaml_sequence(collection, start_line, end_line)
-            self.lines = self.lines[:start_line] + self.lines[end_line:]
-            return self._save()
+            return self._delete_yaml_item(collection, items[match_idx])
 
         raise ApplierError(f"remove_from_array is not supported for {ext}")
 
@@ -6731,6 +7044,11 @@ class Applier:
             return lines
         return self._tab_indent(lines, extra)
 
+    def _column(self, byte: int) -> int:
+        """The column (in characters) that `byte` is at on its line."""
+        src = self.parser.source_bytes
+        return len(src[src.rfind(b"\n", 0, byte) + 1 : byte].decode("utf-8"))
+
     def _starts_line(self, byte: int) -> bool:
         """Whether only whitespace precedes `byte` on its line."""
         src = self.parser.source_bytes
@@ -7215,10 +7533,13 @@ class Applier:
         name (`A::f`, `A::A`), and destructors and operators are named `~A`,
         `operator==`, `operator bool`. Java fields are fields, and Ruby
         methods include `private def` ones and those in `class << self`. Go
-        has its own listing (_list_symbols_go).
+        has its own listing (_list_symbols_go), and so do JSON, YAML and
+        TOML files, which list key paths (_list_config).
         """
         ext = self.parser.ext
         root = self.parser.tree.root_node
+        if ext in _CONFIG_EXTS:
+            return self._list_config()
         if ext == ".go":
             return self._list_symbols_go(root)
         if ext not in (".py", ".rb", ".java") + _JS_EXTS + C_EXTS + CPP_EXTS:
@@ -7228,6 +7549,46 @@ class Applier:
         if not lines_out:
             return "(no top-level symbols found)"
         return "\n".join(lines_out)
+
+    def _list_config(self) -> str:
+        """
+        The list_symbols outline of a JSON, YAML or TOML file: one line
+        `<kind> <path> (line N)` per key path, in file order, the path
+        written as a target (TreeSitterParser.config_entries), and the kind
+        `object` for a key holding an object, mapping or table, `array` (with
+        its item count, `(line 2, 3 items)`; a TOML [[array]] counts its
+        tables) or `key`. A top-level array is the one line `array (top
+        level, 3 items)`. At most _CONFIG_LIST_LIMIT lines are printed; a
+        last line then counts the keys left out and suggests the object they
+        are in for read_symbol. Past the limit the walk only counts, which
+        leaves out the paths and details, so the work stays linear in the
+        file however long it is.
+        """
+        walk = ConfigWalk()
+        lines: list[str] = []
+        more = 0
+        hint = ""
+        for entry in self.parser.config_entries(walk):
+            if len(lines) < _CONFIG_LIST_LIMIT:
+                where = f"line {entry.line}{entry.detail}"
+                if entry.path:
+                    lines.append(f"{entry.kind} {entry.path} ({where})")
+                else:
+                    lines.append(f"{entry.kind} (top level{entry.detail})")
+                continue
+            if not more:
+                # The first key left out names the object being cut.
+                hint = entry.parent or entry.path
+                walk.counting = True
+            more += 1
+        if not lines:
+            return "(no keys found)"
+        if more:
+            noun = "key" if more == 1 else "keys"
+            lines.append(
+                f"... ({more} more {noun}; read a part with read_symbol('{hint}'))"
+            )
+        return "\n".join(lines)
 
     def _list_scope(
         self, scopes: list[tuple[Node, bool]], prefix: str, depth: int, out: list[str]
@@ -7767,7 +8128,9 @@ class Applier:
         """
         node = self.parser.find_node_by_name(target)
         if not node:
-            raise ApplierError(f"Target '{target}' not found in {self.filepath}")
+            raise self._config_missing(
+                target, f"Target '{target}' not found in {self.filepath}"
+            )
 
         func_node = self._typedef_struct(self._callable(node, target), enums=True)
         head = self._signature_head(node, func_node)
@@ -11462,7 +11825,9 @@ class Applier:
 
         node = self._find_symbol_for_comment(target)
         if not node:
-            raise ApplierError(f"Target '{target}' not found in {self.filepath}")
+            raise self._config_missing(
+                target, f"Target '{target}' not found in {self.filepath}"
+            )
 
         insert_line = node.start_point[0]
         existing = self._find_leading_comment_range(insert_line)
@@ -11505,7 +11870,9 @@ class Applier:
 
         node = self._find_symbol_for_comment(target)
         if not node:
-            raise ApplierError(f"Target '{target}' not found in {self.filepath}")
+            raise self._config_missing(
+                target, f"Target '{target}' not found in {self.filepath}"
+            )
 
         start_line = node.start_point[0]
         comment_range = self._find_leading_comment_range(start_line)
@@ -11529,7 +11896,9 @@ class Applier:
 
         node = self._find_symbol_for_comment(target)
         if not node:
-            raise ApplierError(f"Target '{target}' not found in {self.filepath}")
+            raise self._config_missing(
+                target, f"Target '{target}' not found in {self.filepath}"
+            )
 
         start_line = node.start_point[0]
         target_indent = (
@@ -11804,7 +12173,12 @@ class Applier:
         nor a class, saying what it is (_depth_refusal).
 
         For config files (JSON/YAML/TOML), "full" returns the value node's
-        source ('' for a YAML key with no value) and the other depths raise.
+        source ('' for a YAML key with no value) and the other depths raise;
+        a path that cannot be followed is refused with the part that failed
+        (TreeSitterParser.config_miss). A TOML path that names a
+        [table] or [[array]] of tables, or a parent that only its subtables'
+        headers spell (`a` for [a.b]), returns those tables' text with their
+        subtables (_toml_tables_text).
         """
         if depth == "full":
             node = self.parser.find_node_by_name(target)
@@ -11816,8 +12190,17 @@ class Applier:
                 is not None
             ):
                 return ""
+            if not node and self.parser.ext == ".toml":
+                # A [table] reads with its subtables.
+                tables = self.parser.toml_table_group(
+                    self.parser.tree.root_node, target
+                )
+                if tables:
+                    return self._toml_tables_text(tables)
             if not node:
-                raise ApplierError(f"Target '{target}' not found in {self.filepath}")
+                raise self._config_missing(
+                    target, f"Target '{target}' not found in {self.filepath}"
+                )
             # What replace_function and delete_symbol take, and the `;` that
             # ends a TS abstract method or a JS/TS class field, without a
             # comment after it (_code_end).
@@ -12781,9 +13164,10 @@ class Applier:
                 node = self.parser.toml_table(self.parser.tree.root_node, target)
             if node is not None and not self._starts_line(node.start_byte):
                 raise ApplierError(
-                    f"'{target}' does not start its line (it is inside a flow mapping or "
-                    "inline table), so it has no leading comment of its own; a comment "
-                    "line above it would belong to the key the line starts with"
+                    f"'{target}' does not start its line (it shares the line of a "
+                    "list item's dash, a flow mapping, an inline table or an array), "
+                    "so it has no leading comment of its own; a comment line above "
+                    "it would belong to what the line starts with"
                 )
             return node
         node = self.parser.find_node_by_name(target)

@@ -684,7 +684,7 @@ def replace_value(
     `a:` becomes `a: 2`). Refused: a function, class or type (use
     replace_function), a name sharing one value with others (`a = b = 1`)
     and a declaration that cannot have a value (`extern`, TS `declare`).
-    Array elements are not addressable.
+    An array element is its index: 'profiles.0.name'.
 
     Use this when: updating a value that exists.
     Don't use this when: the key is new (add_key), or you edit an array
@@ -866,11 +866,13 @@ def delete_key(
     Delete a key-value pair from a config file, or from a Python or JS/TS
     module-level dict or object literal. The adjacent comma goes too where
     the syntax has one, and deleting the only entry leaves `{}`; YAML and
-    TOML keys otherwise go with their lines.
+    TOML keys otherwise go with their lines. A TOML table goes with its
+    subtables. An element goes by index ('profiles.0'; [[items]]: 'items.1').
 
     Use this when: removing a whole entry.
-    Don't use this when: removing a list item (remove_from_array), or an
-    entry of an object literal passed as an argument (delete_in_body).
+    Don't use this when: removing a list item by its text
+    (remove_from_array), or an entry of an object literal passed as an
+    argument (delete_in_body).
 
     Example:
         target='CONFIG."timeout"'
@@ -1069,7 +1071,8 @@ def list_symbols(file_path: FilePath) -> str:
     enum, interface, namespace, type, macro, field, variable and constant;
     a Go `var x = func(...) {...}`, listed as a variable, also takes the
     body, parameter and signature tools. A name with a prototype or
-    forward declaration is listed once, at its definition. Read-only.
+    forward declaration is listed once, at its definition. A config file
+    lists key paths (object, array, key). Read-only.
 
     Use this when: before editing a file, to get exact target names.
     Don't use this when: you already know the target (read_symbol reads

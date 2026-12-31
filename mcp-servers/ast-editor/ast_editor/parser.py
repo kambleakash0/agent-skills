@@ -1,6 +1,7 @@
 import json
 import os
 import re
+from collections.abc import Iterator, Sequence
 from typing import NamedTuple
 
 import tree_sitter_c
@@ -650,6 +651,102 @@ def toml_key_names(text: str) -> list[str]:
     path spells: the two share one syntax (split_config_path with double
     and single quotes, spaces around dots ignored)."""
     return split_config_path(text, "\"'", strip=True)
+
+
+# A path segment that addresses an array element: an integer, negative to
+# count from the end (-1 is the last element), written without leading zeros.
+_ARRAY_INDEX = re.compile(r"0|-?[1-9][0-9]*")
+
+# Most keys a not-found message lists before it counts the rest.
+_KEYS_SHOWN = 20
+
+
+def config_segments(
+    path: str, quotes: str = '"', strip: bool = False
+) -> list[tuple[str, int | None]]:
+    """
+    The segments of a JSON, YAML or TOML target path (split_config_path) as
+    (name, index): index is the integer an unquoted segment such as '0' or
+    '-1' spells, which addresses an element when the value it follows is an
+    array, else None. A quoted segment ('"0"') is always a key, and on an
+    object, mapping or table so is an integer one.
+    """
+    names = split_config_path(path, quotes, strip)
+    raw = split_config_path(path, quotes, strip, raw=True)
+    return [
+        (name, int(name) if name == text and _ARRAY_INDEX.fullmatch(name) else None)
+        for name, text in zip(names, raw)
+    ]
+
+
+def config_name(name: str) -> str:
+    """A key as a target path segment writes it (quote_config_segment), for
+    the keys a not-found message lists."""
+    return quote_config_segment(name)
+
+
+def array_item(items: list[Node], index: int) -> Node | None:
+    """The element of a list at an index that counts from the end when
+    negative, or None when it is out of range."""
+    return items[index] if -len(items) <= index < len(items) else None
+
+
+def _count_items(count: int) -> str:
+    """'1 item', '2 items'."""
+    return f"{count} item" + ("" if count == 1 else "s")
+
+
+def quote_config_segment(name: str) -> str:
+    """One key name as a segment of a JSON, YAML or TOML target path: the
+    name itself, or in double quotes (escapes written as JSON does) when
+    split_config_path would not read it back as that one name: an empty
+    name, one with a dot, one that starts with a quote or has spaces or tabs
+    around it, or one with a character that does not print."""
+    if (
+        name == ""
+        or "." in name
+        or name[0] in "\"'"
+        or name != name.strip(" \t")
+        or not name.isprintable()
+    ):
+        return json.dumps(name, ensure_ascii=False)
+    return name
+
+
+class ConfigEntry(NamedTuple):
+    """
+    A line of list_symbols for a config file (TreeSitterParser.config_entries):
+      - kind: "object", "array" or "key";
+      - path: the key path as a target spells it, '' for a top-level array
+        (and for every entry while the walk is counting);
+      - line: its 1-based line;
+      - detail: what follows the line in the output (', 3 items'), or '';
+      - parent: the path of the object that holds it, '' at the top level.
+    """
+
+    kind: str
+    path: str
+    line: int
+    detail: str
+    parent: str
+
+
+class ConfigWalk:
+    """The state a list_symbols consumer shares with a config walker (the
+    config_entries generators): once `counting` is set, the walker leaves
+    paths and details out of the entries it yields, as only their number
+    is wanted."""
+
+    def __init__(self) -> None:
+        self.counting = False
+
+
+def _join_config_path(parent: str, segment: str) -> str:
+    return f"{parent}.{segment}" if parent else segment
+
+
+def _count_label(count: int, noun: str) -> str:
+    return f", {count} {noun}" if count == 1 else f", {count} {noun}s"
 
 
 class TreeSitterParser:
@@ -1984,25 +2081,37 @@ class TreeSitterParser:
     def _search_json_dotted(self, root: Node, target_name: str) -> Node | None:
         """
         The value at a key path in a JSON document, or None. The path is
-        followed from the top-level object one key per segment: 'a.b' is
+        followed from the top-level value one segment at a time: 'a.b' is
         key b of the object under the top-level key a, never an a.b nested
         deeper, and a segment in double quotes is one key, dots included
         ('"editor.fontSize"', see split_config_path). Keys compare by their
-        decoded text (json_key_name).
+        decoded text (json_key_name). An integer segment ('0', '-1' for the
+        last) is the element of an array at that index (config_segments);
+        on an object it is a key like any other.
         """
         node = next((c for c in root.named_children if c.type != "comment"), None)
-        for part in split_config_path(target_name):
-            if node is None or node.type != "object":
+        for name, index in config_segments(target_name):
+            if node is None:
                 return None
-            node = next(
-                (
-                    pair.child_by_field_name("value")
-                    for pair in node.named_children
-                    if pair.type == "pair" and self.json_key_name(pair) == part
-                ),
-                None,
-            )
+            if node.type == "object":
+                node = next(
+                    (
+                        pair.child_by_field_name("value")
+                        for pair in node.named_children
+                        if pair.type == "pair" and self.json_key_name(pair) == name
+                    ),
+                    None,
+                )
+            elif node.type == "array" and index is not None:
+                node = array_item(self.array_elements(node), index)
+            else:
+                return None
         return node
+
+    @staticmethod
+    def array_elements(array: Node) -> list[Node]:
+        """The elements of a JSON or TOML array, without its comments."""
+        return [c for c in array.named_children if "comment" not in c.type]
 
     def json_key_name(self, pair: Node) -> str | None:
         """The decoded key of a JSON pair, escapes resolved; None if it has
@@ -2021,39 +2130,91 @@ class TreeSitterParser:
         )
 
     def _search_yaml_dotted(self, root: Node, target_name: str) -> Node | None:
-        """The value node of the pair find_yaml_pair finds, or None (also
-        for a key written with no value, `key:`)."""
-        pair = self.find_yaml_pair(root, target_name)
-        return pair.child_by_field_name("value") if pair is not None else None
+        """The value node of the entry find_yaml_pair finds (yaml_entry_value),
+        or None (also for a key or an item written with no value, `key:`
+        and `-`)."""
+        entry = self.find_yaml_pair(root, target_name)
+        return self.yaml_entry_value(entry) if entry is not None else None
 
     def find_yaml_pair(self, root: Node, target_name: str) -> Node | None:
         """
-        The entry (yaml_entries) at a key path in a YAML stream, or None.
-        The path is followed from a document's top-level mapping one key per
-        segment: 'a.b' is key b of the mapping under the top-level key a,
-        never an a.b nested deeper. Block and flow mappings are followed
-        alike, so 'a.x' is x in `a: {x: 1}`. A segment in double quotes is
-        one key, dots included ('"a.b"', see split_config_path). The
+        The entry at a key path in a YAML stream, or None: a mapping entry
+        (yaml_entries) or an item of a sequence (yaml_items). The path is
+        followed from a document's top-level value one segment at a time:
+        'a.b' is key b of the mapping under the top-level key a, never an
+        a.b nested deeper. Block and flow mappings are followed alike, so
+        'a.x' is x in `a: {x: 1}`. A segment in double quotes is one key,
+        dots included ('"a.b"', see split_config_path). An integer segment
+        ('0', '-1' for the last) is the item of a block or flow sequence at
+        that index (config_segments), so 'a.1.x' is x in the second item of
+        the list a; on a mapping it is a key like any other (`1: x`). The
         documents of a multi-document stream are tried in order. A key
         written in quotes matches the name it spells, escapes resolved
         ('it''s' is it's, "caf\\u00e9" café), as add_key compares keys.
         """
-        parts = split_config_path(target_name, strip=True)
+        parts = config_segments(target_name, strip=True)
         for doc in root.named_children:
             if doc.type != "document":
                 continue
-            pair, node = None, self.yaml_mapping(doc)
-            for part in parts:
-                pair = next(
-                    (e for e in self.yaml_entries(node) if self._yaml_key_is(e, part)),
-                    None,
-                )
-                if pair is None:
+            entry, content = None, doc
+            for name, index in parts:
+                entry = self._yaml_child(content, name, index)
+                if entry is None:
                     break
-                node = self.yaml_mapping(pair.child_by_field_name("value"))
-            if pair is not None:
-                return pair
+                content = self.yaml_entry_value(entry)
+            if entry is not None:
+                return entry
         return None
+
+    def _yaml_child(self, content: Node | None, name: str, index: int | None):
+        """The entry of the YAML mapping a document or value node holds that
+        has the key `name`, or the item of the sequence it holds at `index`
+        (an integer segment); None if there is none."""
+        collection = self.yaml_content(content)
+        if collection is None:
+            return None
+        if collection.type in ("block_mapping", "flow_mapping"):
+            return next(
+                (
+                    e
+                    for e in self.yaml_entries(collection)
+                    if self._yaml_key_is(e, name)
+                ),
+                None,
+            )
+        if index is not None:
+            return array_item(self.yaml_items(collection), index)
+        return None
+
+    @staticmethod
+    def yaml_items(sequence: Node) -> list[Node]:
+        """The items of a YAML block or flow sequence (as yaml_content
+        returns it): block_sequence_items, or the elements of a flow
+        sequence. Comments are left out; a node that is no sequence has
+        none."""
+        if sequence.type == "block_sequence":
+            return [
+                c for c in sequence.named_children if c.type == "block_sequence_item"
+            ]
+        if sequence.type == "flow_sequence":
+            return [c for c in sequence.named_children if "comment" not in c.type]
+        return []
+
+    @staticmethod
+    def yaml_entry_value(entry: Node) -> Node | None:
+        """The value node of a YAML entry: a pair's value, a sequence item's
+        content, or the element of a flow sequence itself; None for a key
+        written with no value (`key:`, `{key}`) and for an item with none
+        (`-`)."""
+        if entry.type == "block_sequence_item":
+            return next(
+                (c for c in entry.named_children if "comment" not in c.type), None
+            )
+        if entry.parent is not None and entry.parent.type == "flow_sequence":
+            return entry
+        if entry.type == "flow_node":
+            return None
+        return entry.child_by_field_name("value")
 
     def _yaml_key_is(self, pair: Node, name: str) -> bool:
         """Whether a YAML entry's key is `name`: the name its source spells
@@ -2107,10 +2268,10 @@ class TreeSitterParser:
             return name if isinstance(name, str) else text[1:-1]
         return text
 
-    def yaml_mapping(self, node: Node | None) -> Node | None:
-        """The block_mapping or flow_mapping that a YAML document or value
-        node holds (past directives, an anchor or a tag), or None if it holds
-        something else or nothing."""
+    def yaml_content(self, node: Node | None) -> Node | None:
+        """What a YAML document or value node holds, past directives, an
+        anchor or a tag: a block or flow mapping or sequence, a scalar or
+        an alias; None if it holds nothing."""
         if node is not None and node.type == "document":
             node = next(
                 (
@@ -2129,44 +2290,130 @@ class TreeSitterParser:
                 ),
                 None,
             )
+        return node
+
+    def yaml_mapping(self, node: Node | None) -> Node | None:
+        """The block_mapping or flow_mapping that a YAML document or value
+        node holds (past directives, an anchor or a tag), or None if it holds
+        something else or nothing."""
+        node = self.yaml_content(node)
         if node is not None and node.type in ("block_mapping", "flow_mapping"):
             return node
         return None
 
     def _search_toml_dotted(self, root: Node, target_name: str) -> Node | None:
-        """The value of the pair toml_pair finds, or None."""
-        pair = self.toml_pair(root, target_name)
-        return self.toml_value(pair) if pair is not None else None
+        """The value of the entry toml_pair finds (toml_entry_value), or
+        None."""
+        entry = self.toml_pair(root, target_name)
+        return self.toml_entry_value(entry) if entry is not None else None
+
+    def toml_entry_value(self, entry: Node) -> Node | None:
+        """The value node of what toml_pair finds: a pair's value, or an
+        array element itself."""
+        return self.toml_value(entry) if entry.type == "pair" else entry
 
     def toml_pair(self, root: Node, target_name: str) -> Node | None:
         """
-        The pair that defines the key a TOML target path names, or None. The
-        path is the key's full name from the top level, written like a TOML
-        dotted key (toml_key_names: '"a.b"' or "'a.b'" is one name), and
-        names compare by what they spell, so [a."b.c"] and [ a . 'b.c' ]
-        are the same table. It can name a top-level key ('version'), a key
-        in a [table] ('project.version', 'a.b.key' in [a.b]), a dotted key
-        (`x.y = 1` is 'x.y'; in [t], 't.x.y') or a key in an inline table
-        ('t.a' in `t = { a = 1 }`, nested ones too). Like the JSON and YAML
-        lookups, a path never resolves to a key somewhere deeper: a
-        top-level target does not match a key inside a table. [[array]]
-        tables are not searched, as array elements are not addressable.
+        The pair that defines the key a TOML target path names, or an
+        element of an inline array, or None. The path is the key's full name
+        from the top level, written like a TOML dotted key (toml_key_names:
+        '"a.b"' or "'a.b'" is one name), and names compare by what they
+        spell, so [a."b.c"] and [ a . 'b.c' ] are the same table. It can
+        name a top-level key ('version'), a key in a [table]
+        ('project.version', 'a.b.key' in [a.b]), a dotted key (`x.y = 1` is
+        'x.y'; in [t], 't.x.y') or a key in an inline table ('t.a' in
+        `t = { a = 1 }`, nested ones too). An integer segment ('0', '-1'
+        for the last) after the name of a key whose value is an inline
+        array is the element at that index ('a.0' in `a = [1, 2]`, 'a.1.x'
+        in `a = [{ x = 1 }, { x = 2 }]`); where there is no such array it is
+        a key like any other. Like the JSON and YAML lookups, a path never
+        resolves to a key somewhere deeper: a top-level target does not
+        match a key inside a table. An [[array]] table's element is
+        addressed by its index: 'items.0.name' is the key of the first
+        [[items]] and 'items.-1.name' that of the last (see toml_resolve,
+        which refuses an index out of range).
         """
-        want = toml_key_names(target_name)
-        for names, pair in self._toml_pairs(root):
-            if names == want:
+        parts = config_segments(target_name, "\"'", True)
+        raw = [name for name, _ in parts]
+        # An [[array]] table's index is normalized first (toml_resolve); an
+        # index into an inline array is followed by _toml_follow.
+        resolved = self.toml_resolve(root, raw)
+        found = self._toml_follow(
+            list(self._toml_pairs(root)),
+            [(name, index) for name, (_, index) in zip(resolved, parts)],
+        )
+        if found is not None:
+            return found
+        # A key of a [table] below an [[array]] element is also found
+        # without the index, as it was before elements were addressable.
+        for names, pair in self._toml_pairs(root, spelled=True):
+            if names == raw:
                 return pair
         return None
 
-    def _toml_pairs(self, root: Node):
-        """Yield (full key names, pair) for each pair of a TOML document
-        outside [[array]] tables, in document order, the pairs of inline
-        tables included."""
+    def _toml_follow(
+        self, entries: list[tuple[list[str], Node]], want: list[tuple[str, int | None]]
+    ) -> Node | None:
+        """The pair of `entries` ((key names, pair) of a document or an inline
+        table) that the path `want` names, or an array element below one of
+        them."""
+        names = [name for name, _ in want]
+        for have, pair in entries:
+            if have == names:
+                return pair
+        for have, pair in entries:
+            if len(have) < len(want) and have == names[: len(have)]:
+                found = self._toml_into(self.toml_value(pair), want[len(have) :])
+                if found is not None:
+                    return found
+        return None
+
+    def _toml_into(
+        self, value: Node | None, want: list[tuple[str, int | None]]
+    ) -> Node | None:
+        """What the path `want` names below a TOML value: for an array its
+        element at the index the first segment spells (followed on by the
+        rest), for an inline table the pair it names (_toml_follow)."""
+        if value is None:
+            return None
+        if value.type == "inline_table":
+            return self._toml_follow(self._toml_inline_pairs(value), want)
+        index = want[0][1]
+        if value.type != "array" or index is None:
+            return None
+        element = array_item(self.array_elements(value), index)
+        if element is None or len(want) == 1:
+            return element
+        return self._toml_into(element, want[1:])
+
+    def _toml_inline_pairs(self, table: Node) -> list[tuple[list[str], Node]]:
+        """(key names, pair) for the pairs of an inline table, the pairs of
+        inline tables inside them too, names relative to the table."""
+        return [
+            entry
+            for pair in table.named_children
+            if pair.type == "pair"
+            for entry in self._toml_pair_names([], pair)
+        ]
+
+    def _toml_pairs(self, root: Node, spelled: bool = False):
+        """Yield (full key names, pair) for each pair of a TOML document in
+        document order, the pairs of inline tables included. The pairs of an
+        [[array]] element have its index in their names ('items.1.name',
+        see toml_layout). With `spelled`, only the pairs of [table]s are
+        yielded, by the names their headers spell ('items.sub.z' for a
+        [items.sub] below an [[items]] element)."""
+        resolved = {node.start_byte: names for node, names in self.toml_layout(root)[0]}
         for child in root.named_children:
             if child.type == "pair":
                 yield from self._toml_pair_names([], child)
-            elif child.type == "table":
-                prefix = self.toml_header_names(child)
+            elif child.type in ("table", "table_array_element"):
+                if spelled:
+                    prefix = (
+                        self.toml_header_names(child) if child.type == "table" else None
+                    )
+                else:
+                    prefix = resolved.get(child.start_byte)
                 if prefix is None:
                     continue
                 for pair in child.named_children:
@@ -2207,17 +2454,696 @@ class TreeSitterParser:
         return toml_key_names(self.node_text(header))
 
     def toml_table(self, root: Node, target_name: str) -> Node | None:
-        """The [table] whose header spells the names of the TOML target path
-        target_name (as toml_pair compares them), or None."""
-        want = toml_key_names(target_name)
+        """The [table], or the [[array]] element when the path ends in an
+        index ('items.1'), whose header spells the names of the TOML target
+        path target_name (as toml_pair compares them), or None. A [table]
+        below an [[array]] element is also found without the index
+        ('items.sub' is the first [items.sub]), as it was before elements
+        were addressable."""
+        raw = toml_key_names(target_name)
+        want = self.toml_resolve(root, raw)
+        headers = self.toml_layout(root)[0]
+        found = next((node for node, names in headers if names == want), None)
+        if found is not None:
+            return found
         return next(
             (
-                c
-                for c in root.named_children
-                if c.type == "table" and self.toml_header_names(c) == want
+                node
+                for node, _ in headers
+                if node.type == "table" and self.toml_header_names(node) == raw
             ),
             None,
         )
+
+    def toml_table_group(self, root: Node, target_name: str) -> list[Node]:
+        """The header nodes, in document order, of the tables that the TOML
+        target path names: the table itself, its subtables and the tables
+        it holds only through them (`mcp_servers` when only
+        [mcp_servers.x] exists), or all elements of an array of tables with
+        their subtables, or one element ('items.1') with its subtables.
+        Empty when no header spells the path or starts with it."""
+        want = self.toml_resolve(root, toml_key_names(target_name))
+        return [
+            node
+            for node, names in self.toml_layout(root)[0]
+            if names[: len(want)] == want
+        ]
+
+    def toml_layout(
+        self, root: Node
+    ) -> tuple[list[tuple[Node, list[str]]], dict[tuple[str, ...], int]]:
+        """(headers, arrays) of a TOML document. headers has each [table]
+        and [[array]] element node with the names its header resolves to,
+        in document order: an [[array]] element's names end with its index
+        (['items', '1'] for the second [[items]]), and so do those of the
+        tables below it ([items.sub] after it is ['items', '1', 'sub']).
+        arrays maps the resolved names of each array of tables to its
+        number of elements."""
+        headers: list[tuple[Node, list[str]]] = []
+        arrays: dict[tuple[str, ...], int] = {}
+        # The resolved names of the latest element of each array of tables,
+        # by the names its header spells.
+        current: dict[tuple[str, ...], list[str]] = {}
+        for node in root.named_children:
+            if node.type not in ("table", "table_array_element"):
+                continue
+            spelled = self.toml_header_names(node)
+            if spelled is None:
+                continue
+            is_element = node.type == "table_array_element"
+            names: list[str] = []
+            for i, name in enumerate(spelled):
+                names.append(name)
+                # The name of the element itself is not an earlier element's.
+                if tuple(spelled[: i + 1]) in current and not (
+                    is_element and i == len(spelled) - 1
+                ):
+                    names = list(current[tuple(spelled[: i + 1])])
+            if is_element:
+                count = arrays.get(tuple(names), 0)
+                arrays[tuple(names)] = count + 1
+                names.append(str(count))
+                # A new element starts the arrays inside it over.
+                for key in [k for k in current if k[: len(spelled)] == tuple(spelled)]:
+                    del current[key]
+                current[tuple(spelled)] = list(names)
+            headers.append((node, names))
+        return headers, arrays
+
+    def toml_resolve(self, root: Node, names: list[str]) -> list[str]:
+        """The names of a TOML target path as toml_layout resolves headers:
+        the index that follows an array of tables is normalized (-1 is its
+        last element). Raises ApplierError for an index out of range."""
+        arrays = self.toml_layout(root)[1]
+        if not arrays:
+            return names
+        out: list[str] = []
+        for name in names:
+            count = arrays.get(tuple(out))
+            # An index is spelled as the JSON and YAML paths spell one: '00'
+            # and '-0' are names.
+            if count is not None and _ARRAY_INDEX.fullmatch(name):
+                index = int(name)
+                if not -count <= index < count:
+                    where = ".".join(config_name(part) for part in out)
+                    raise ApplierError(
+                        f"'{where}' has {count} table{'s' if count != 1 else ''}; "
+                        f"index {name} is out of range"
+                    )
+                name = str(index % count)
+            out.append(name)
+        return out
+
+    @staticmethod
+    def toml_content_end(table: Node) -> Node:
+        """The last child of a TOML [table] or [[array]] element that is not
+        a comment: the node the table's content ends with. The grammar also
+        puts the comment lines before the next header into the table, but
+        they belong to that table."""
+        return next(c for c in reversed(table.children) if c.type != "comment")
+
+    def toml_table_spans(self, root: Node, nodes: list[Node]) -> list[tuple[int, int]]:
+        """The (first row, last row) of each given [table] or [[array]]
+        element node of a TOML document, the last row included. A table runs
+        from the comment lines directly above its header (no blank line
+        between) through its last line of content and the comment lines that
+        follow it without a blank line, such as a commented-out key, unless
+        those sit directly above the next header, which then owns them.
+        Only comment nodes count as comment lines, not a line inside a
+        multi-line string that starts with '#'."""
+        source = self.source_bytes
+        rows: set[int] = set()
+
+        def note(node: Node) -> None:
+            if (
+                node.type == "comment"
+                and not source[
+                    node.start_byte - node.start_point[1] : node.start_byte
+                ].strip()
+            ):
+                rows.add(node.start_point[0])
+
+        headers = []
+        for child in root.named_children:
+            if child.type in ("table", "table_array_element"):
+                headers.append(child)
+                for sub in child.named_children:
+                    note(sub)
+            else:
+                note(child)
+        following = {h.start_byte: i + 1 for i, h in enumerate(headers)}
+
+        def attached(row: int) -> int:
+            while row - 1 in rows:
+                row -= 1
+            return row
+
+        spans = []
+        for node in nodes:
+            end = self.toml_content_end(node).end_point[0]
+            i = following[node.start_byte]
+            limit = attached(headers[i].start_point[0]) if i < len(headers) else None
+            while end + 1 in rows and (limit is None or end + 1 < limit):
+                end += 1
+            spans.append((attached(node.start_point[0]), end))
+        return spans
+
+    @staticmethod
+    def toml_inline_entries(value: str) -> list[str] | None:
+        """The `key = value` source of each entry of `value` written as an
+        inline table (`{ a = 1, b = { c = 2 } }`: ['a = 1', 'b = { c = 2 }']),
+        or None when it is anything else."""
+        source = f"v = {value}\n".encode()
+        root = Parser(Language(tree_sitter_toml.language())).parse(source).root_node
+        if root.has_error or len(root.named_children) != 1:
+            return None
+        pair = root.named_children[0]
+        inline = TreeSitterParser.toml_value(pair) if pair.type == "pair" else None
+        if inline is None or inline.type != "inline_table":
+            return None
+        return [
+            source[c.start_byte : c.end_byte].decode("utf-8")
+            for c in inline.named_children
+            if c.type == "pair"
+        ]
+
+    def config_miss(self, target_name: str) -> str | None:
+        """
+        Why a JSON, YAML or TOML key path finds nothing: a message that names
+        the part that failed and what is there (a key missing and the keys
+        beside it, an index out of range, a key or an index on the wrong
+        kind of value). None when the path resolves, or reaches only what
+        the lookups do not return (a TOML [table]), and for other files.
+        """
+        if not target_name:
+            return None
+        root = self.tree.root_node
+        if self.ext == ".json":
+            return self._json_miss(root, target_name)
+        if self.ext in (".yml", ".yaml"):
+            return self._yaml_miss(root, target_name)
+        if self.ext == ".toml":
+            headers, arrays = self.toml_layout(root)
+            parts = config_segments(target_name, "\"'", True)
+            try:
+                # The index after an [[array]] is normalized (-1 is the last).
+                resolved = self.toml_resolve(root, [name for name, _ in parts])
+            except ApplierError as error:
+                return str(error)
+            entries: list[tuple[list[str], Node | None]] = [
+                (names, pair) for names, pair in self._toml_pairs(root)
+            ]
+            # Headers by the names they resolve to ('items.1.sub').
+            entries += [(names, None) for _, names in headers]
+            want = [(name, index) for name, (_, index) in zip(resolved, parts)]
+            where: list[str] = []
+            miss = self._toml_miss(entries, want, 0, where, arrays)
+            if miss is None or tuple(resolved[: len(where)]) not in arrays:
+                return miss
+            # A name followed an array of tables. The pairs of a [table] below
+            # one are also found by the names its header spells (toml_pair):
+            # a path that gets further by those is explained by them, and one
+            # that reaches such a pair is no miss of the path.
+            spelled: list[tuple[list[str], Node | None]] = [
+                (names, pair) for names, pair in self._toml_pairs(root, spelled=True)
+            ]
+            for node, _ in headers:
+                header = self.toml_header_names(node)
+                if node.type == "table" and header is not None:
+                    spelled.append((header, None))
+            further: list[str] = []
+            other = self._toml_miss(spelled, parts, 0, further)
+            if other is None:
+                raw = [name for name, _ in parts]
+                if any(names == raw and pair for names, pair in spelled):
+                    return None
+                return miss
+            return other if len(further) > len(where) else miss
+        return None
+
+    def _miss_key(self, where: list[str], name: str, keys: list[str]) -> str:
+        """The message for a key that an object, mapping or table lacks: the
+        keys it has are listed, as a target writes them, up to a limit."""
+        place = (
+            f"under '{'.'.join(where)}' in {self.filepath}"
+            if where
+            else f"at the top level of {self.filepath}"
+        )
+        shown = [config_name(key) for key in dict.fromkeys(keys)]
+        there = "no keys there"
+        if shown:
+            there = "keys there: " + ", ".join(shown[:_KEYS_SHOWN])
+            if len(shown) > _KEYS_SHOWN:
+                there += f", ... ({len(shown) - _KEYS_SHOWN} more)"
+        return f"Key '{config_name(name)}' not found {place}; {there}"
+
+    def _miss_index(
+        self, where: list[str], count: int, index: int | None
+    ) -> str | None:
+        """The message for a segment that does not pick an element of an
+        array of `count` items: not an integer, or out of range. None if it
+        does."""
+        here = f"'{'.'.join(where)}'" if where else f"the top level of {self.filepath}"
+        if index is None:
+            if count == 0:
+                message = f"{here} is an empty array (0 items)"
+            else:
+                example = ".".join([*where, "0"])
+                message = (
+                    f"{here} is an array ({_count_items(count)}): "
+                    f"use an index such as '{example}'"
+                )
+            return message[0].upper() + message[1:]
+        if -count <= index < count:
+            return None
+        return f"Index {index} is out of range for {here} ({_count_items(count)})"
+
+    def _miss_scalar(self, where: list[str], kind: str) -> str:
+        """The message for a segment below a value that holds nothing: `kind`
+        says what it is ('a string', 'null')."""
+        if not where:
+            return f"The top level of {self.filepath} is {kind}, not an object"
+        if _ARRAY_INDEX.fullmatch(where[-1]):
+            # An element has no name of its own: its whole path says where.
+            return f"'{'.'.join(where)}' is {kind}, not an object"
+        under = f" under '{'.'.join(where[:-1])}'" if len(where) > 1 else ""
+        return f"'{where[-1]}'{under} is {kind}, not an object"
+
+    def _json_miss(self, root: Node, target_name: str) -> str | None:
+        """config_miss for a JSON document."""
+        node = next((c for c in root.named_children if c.type != "comment"), None)
+        where: list[str] = []
+        for name, index in config_segments(target_name):
+            if node is None:
+                return None
+            if node.type == "object":
+                pairs = [c for c in node.named_children if c.type == "pair"]
+                hit = next((p for p in pairs if self.json_key_name(p) == name), None)
+                if hit is None:
+                    keys = [self.json_key_name(p) for p in pairs]
+                    return self._miss_key(
+                        where, name, [k for k in keys if k is not None]
+                    )
+                node = hit.child_by_field_name("value")
+                where.append(config_name(name))
+            elif node.type == "array":
+                items = self.array_elements(node)
+                message = self._miss_index(where, len(items), index)
+                if message is not None or index is None:
+                    return message
+                node = items[index]
+                where.append(str(index))
+            else:
+                kind = {
+                    "string": "a string",
+                    "number": "a number",
+                    "true": "a boolean",
+                    "false": "a boolean",
+                    "null": "null",
+                }.get(node.type, "a value")
+                return self._miss_scalar(where, kind)
+        return None
+
+    def _yaml_miss(self, root: Node, target_name: str) -> str | None:
+        """config_miss for a YAML stream: the failure that got furthest along
+        the path in any of its documents."""
+        parts = config_segments(target_name, strip=True)
+        best: tuple[int, str] | None = None
+        for doc in root.named_children:
+            if doc.type != "document":
+                continue
+            content: Node | None = doc
+            where: list[str] = []
+            for depth, (name, index) in enumerate(parts):
+                node = self.yaml_content(content)
+                message = None
+                if (
+                    node is None
+                    and depth == 0
+                    or (
+                        node is not None
+                        and node.type in ("block_mapping", "flow_mapping")
+                    )
+                ):
+                    entries = self.yaml_entries(node)
+                    hit = next((e for e in entries if self._yaml_key_is(e, name)), None)
+                    if hit is None:
+                        keys = [self._yaml_entry_name(e) for e in entries]
+                        message = self._miss_key(
+                            where, name, [k for k in keys if k is not None]
+                        )
+                    else:
+                        content = self.yaml_entry_value(hit)
+                        where.append(config_name(name))
+                elif node is not None and node.type in (
+                    "block_sequence",
+                    "flow_sequence",
+                ):
+                    items = self.yaml_items(node)
+                    message = self._miss_index(where, len(items), index)
+                    if message is None and index is not None:
+                        content = self.yaml_entry_value(items[index])
+                        where.append(str(index))
+                else:
+                    message = self._miss_scalar(where, self._yaml_kind(node))
+                if message is not None:
+                    if best is None or depth > best[0]:
+                        best = (depth, message)
+                    break
+            else:
+                return None
+        return best[1] if best is not None else None
+
+    def _yaml_entry_name(self, entry: Node) -> str | None:
+        """The key a YAML mapping entry spells (yaml_key_name), or None."""
+        key = self.yaml_entry_key(entry)
+        return self.yaml_key_name(self.node_text(key)) if key is not None else None
+
+    def _yaml_kind(self, node: Node | None) -> str:
+        """What a YAML scalar is, for _miss_scalar: 'a string', 'a number',
+        'a boolean' or 'null'."""
+        if node is None:
+            return "null"
+        while node.type == "plain_scalar" and node.named_children:
+            node = node.named_children[0]
+        return {
+            "integer_scalar": "a number",
+            "float_scalar": "a number",
+            "boolean_scalar": "a boolean",
+            "null_scalar": "null",
+            "timestamp_scalar": "a timestamp",
+            "alias": "an alias",
+        }.get(node.type, "a string")
+
+    def _toml_miss(
+        self,
+        entries: list[tuple[list[str], Node | None]],
+        parts: list[tuple[str, int | None]],
+        start: int,
+        where: list[str],
+        arrays: dict[tuple[str, ...], int] | None = None,
+    ) -> str | None:
+        """config_miss for TOML below a table: `entries` are the key names of
+        everything it holds, as (names, pair) with no pair for a [table]
+        header, relative to the table; `parts[start:]` is the path left.
+        `arrays` counts the elements of each array of tables (toml_layout):
+        a name that is no index cannot pick one."""
+        level: list[str] = []
+        for i in range(start, len(parts)):
+            name = parts[i][0]
+            below = [*level, name]
+            if any(names[: len(below)] == below for names, _ in entries):
+                level = below
+                where.append(config_name(name))
+                continue
+            count = (arrays or {}).get(tuple(level))
+            if count is not None:
+                tables = f"{count} table" + ("" if count == 1 else "s")
+                example = ".".join([*where, "0"])
+                return (
+                    f"'{'.'.join(where)}' has {tables}: "
+                    f"use an index such as '{example}'"
+                )
+            pair = next((p for names, p in entries if names == level and p), None)
+            if pair is None:
+                keys = [
+                    names[len(level)]
+                    for names, _ in entries
+                    if len(names) > len(level) and names[: len(level)] == level
+                ]
+                return self._miss_key(where, name, keys)
+            return self._toml_value_miss(self.toml_value(pair), parts, i, where)
+        return None
+
+    def _toml_value_miss(
+        self,
+        value: Node | None,
+        parts: list[tuple[str, int | None]],
+        start: int,
+        where: list[str],
+    ) -> str | None:
+        """config_miss for TOML below a value: an array is indexed, an inline
+        table searched, a scalar holds nothing."""
+        for i in range(start, len(parts)):
+            index = parts[i][1]
+            if value is not None and value.type == "inline_table":
+                entries: list[tuple[list[str], Node | None]] = [
+                    (names, pair) for names, pair in self._toml_inline_pairs(value)
+                ]
+                return self._toml_miss(entries, parts, i, where)
+            if value is not None and value.type == "array":
+                items = self.array_elements(value)
+                message = self._miss_index(where, len(items), index)
+                if message is not None or index is None:
+                    return message
+                value = items[index]
+                where.append(str(index))
+            else:
+                kind = {
+                    "string": "a string",
+                    "integer": "a number",
+                    "float": "a number",
+                    "boolean": "a boolean",
+                }.get(value.type if value is not None else "", "a date or time")
+                return self._miss_scalar(where, kind)
+        return None
+
+    def config_entries(self, walk: ConfigWalk) -> Iterator[ConfigEntry]:
+        """
+        The entries list_symbols prints for a JSON, YAML or TOML file, in
+        file order, as a generator that does its work as it is read. It
+        descends into objects, mappings, tables and inline tables, never
+        into arrays, so each entry is a key whose path is a target (see
+        quote_config_segment). A top-level array is one entry with no path
+        and nothing follows it. YAML is read as the target lookups read it,
+        the first document only, and a key that is no plain or quoted
+        scalar (`? [a, b]`) is left out.
+        """
+        root = self.tree.root_node
+        if self.ext == ".json":
+            return self._json_entries(root, walk)
+        if self.ext == ".toml":
+            return self._toml_entries(root, walk)
+        return self._yaml_entries(root, walk)
+
+    @staticmethod
+    def _item_count(node: Node) -> int:
+        """The number of items of an array or sequence node: its children
+        but for comments."""
+        return sum(1 for c in node.named_children if c.type != "comment")
+
+    def _value_entry(
+        self, value: Node | None, path: str, line: int, parent: str, walk: ConfigWalk
+    ) -> ConfigEntry:
+        """The entry of a key whose value `value` is not an object: an array
+        (with its item count) or a key."""
+        if value is not None and value.type in (
+            "array",
+            "block_sequence",
+            "flow_sequence",
+        ):
+            detail = (
+                "" if walk.counting else _count_label(self._item_count(value), "item")
+            )
+            return ConfigEntry("array", path, line, detail, parent)
+        return ConfigEntry("key", path, line, "", parent)
+
+    def _json_entries(self, root: Node, walk: ConfigWalk) -> Iterator[ConfigEntry]:
+        top = next((c for c in root.named_children if c.type != "comment"), None)
+        if top is not None and top.type == "array":
+            yield self._value_entry(top, "", top.start_point[0] + 1, "", walk)
+        if top is None or top.type != "object":
+            return
+        # One iterator per open object instead of recursion, so a deeply
+        # nested file cannot exhaust the stack.
+        # A key repeated in an object is left out, with what is under it:
+        # target lookups only reach the first one.
+        stack = [(iter(top.named_children), "", set[str]())]
+        while stack:
+            pairs, parent, seen = stack[-1]
+            for pair in pairs:
+                key = pair.child_by_field_name("key")
+                value = pair.child_by_field_name("value")
+                if pair.type != "pair" or key is None or value is None:
+                    continue
+                name = self.json_key_name(pair) or ""
+                if name in seen:
+                    continue
+                seen.add(name)
+                path = ""
+                if not walk.counting:
+                    path = _join_config_path(parent, quote_config_segment(name))
+                line = pair.start_point[0] + 1
+                if value.type == "object":
+                    yield ConfigEntry("object", path, line, "", parent)
+                    stack.append((iter(value.named_children), path, set[str]()))
+                    break
+                yield self._value_entry(value, path, line, parent, walk)
+            else:
+                stack.pop()
+
+    @staticmethod
+    def _yaml_content(node: Node | None) -> Node | None:
+        """What a YAML document or value node holds, past its block and flow
+        node wrappers, anchor and tag: a mapping, a sequence, a scalar or an
+        alias; None for nothing."""
+        if node is not None and node.type == "document":
+            node = next(
+                (
+                    c
+                    for c in node.named_children
+                    if c.type in ("block_node", "flow_node")
+                ),
+                None,
+            )
+        while node is not None and node.type in ("block_node", "flow_node"):
+            node = next(
+                (
+                    c
+                    for c in node.named_children
+                    if c.type not in ("anchor", "tag", "comment")
+                ),
+                None,
+            )
+        return node
+
+    def _yaml_scalar_key(self, key: Node) -> bool:
+        """Whether a YAML entry key is a one-line plain or quoted scalar,
+        the keys a target path can spell."""
+        return (
+            key.type == "flow_node"
+            and all(
+                c.type
+                in (
+                    "plain_scalar",
+                    "double_quote_scalar",
+                    "single_quote_scalar",
+                    "anchor",
+                    "tag",
+                    "comment",
+                )
+                for c in key.named_children
+            )
+            and key.start_point[0] == key.end_point[0]
+        )
+
+    def _yaml_entries(self, root: Node, walk: ConfigWalk) -> Iterator[ConfigEntry]:
+        doc = next((c for c in root.named_children if c.type == "document"), None)
+        top = self._yaml_content(doc)
+        if top is not None and top.type in ("block_sequence", "flow_sequence"):
+            yield self._value_entry(top, "", top.start_point[0] + 1, "", walk)
+        # A key repeated in a mapping is left out, with what is under it:
+        # target lookups only reach the first one.
+        stack = [(iter(self.yaml_entries(top)), "", set[str]())]
+        while stack:
+            entries, parent, seen = stack[-1]
+            for entry in entries:
+                key = self.yaml_entry_key(entry)
+                if key is None or not self._yaml_scalar_key(key):
+                    continue
+                name = self.yaml_key_name(self.node_text(key))
+                if name in seen:
+                    continue
+                seen.add(name)
+                path = ""
+                if not walk.counting:
+                    path = _join_config_path(parent, quote_config_segment(name))
+                line = entry.start_point[0] + 1
+                value = self._yaml_content(entry.child_by_field_name("value"))
+                if value is not None and value.type in (
+                    "block_mapping",
+                    "flow_mapping",
+                ):
+                    yield ConfigEntry("object", path, line, "", parent)
+                    stack.append((iter(self.yaml_entries(value)), path, set[str]()))
+                    break
+                yield self._value_entry(value, path, line, parent, walk)
+            else:
+                stack.pop()
+
+    @staticmethod
+    def _toml_path(names: Sequence[str]) -> str:
+        return ".".join(quote_config_segment(n) for n in names)
+
+    def _toml_entries(self, root: Node, walk: ConfigWalk) -> Iterator[ConfigEntry]:
+        headers: list[tuple[Node, tuple[str, ...]]] = []
+        elements: dict[tuple[str, ...], int] = {}
+        for child in root.named_children:
+            if child.type in ("table", "table_array_element"):
+                names = self.toml_header_names(child)
+                if names is not None:
+                    headers.append((child, tuple(names)))
+                    if child.type == "table_array_element":
+                        elements[tuple(names)] = elements.get(tuple(names), 0) + 1
+        yield from self._toml_pair_entries(
+            [c for c in root.named_children if c.type == "pair"], "", walk
+        )
+        listed: set[tuple[str, ...]] = set()
+        for table, names in headers:
+            line = table.start_point[0] + 1
+            if table.type == "table_array_element":
+                # An [[array]] inside an [[array]] element is one array per
+                # element, which no path names, so it is left out like the
+                # tables there.
+                if any(names[:n] in elements for n in range(1, len(names))):
+                    continue
+                # The element tables are listed as one array, at the first.
+                if names not in listed:
+                    listed.add(names)
+                    path = parent = ""
+                    if not walk.counting:
+                        path = self._toml_path(names)
+                        parent = self._toml_path(names[:-1])
+                    detail = (
+                        "" if walk.counting else _count_label(elements[names], "table")
+                    )
+                    yield ConfigEntry("array", path, line, detail, parent)
+                continue
+            # A [table] under an [[array]] belongs to its last element.
+            if any(names[:n] in elements for n in range(1, len(names) + 1)):
+                continue
+            path = ""
+            # Each prefix of the header no table has named yet (an implicit
+            # parent) is listed once, at the line of the first table under it.
+            for n in range(1, len(names) + 1):
+                if names[:n] in listed:
+                    continue
+                listed.add(names[:n])
+                path = parent = ""
+                if not walk.counting:
+                    path = self._toml_path(names[:n])
+                    parent = self._toml_path(names[: n - 1])
+                yield ConfigEntry("object", path, line, "", parent)
+            if not walk.counting:
+                path = self._toml_path(names)
+            yield from self._toml_pair_entries(
+                [c for c in table.named_children if c.type == "pair"], path, walk
+            )
+
+    def _toml_pair_entries(
+        self, pairs: list[Node], parent: str, walk: ConfigWalk
+    ) -> Iterator[ConfigEntry]:
+        """The entries of TOML pairs under the path `parent`: each pair,
+        and the pairs of an inline table after the pair that holds it."""
+        stack = [(iter(pairs), parent)]
+        while stack:
+            items, parent = stack[-1]
+            for pair in items:
+                if pair.type != "pair":
+                    continue
+                path = ""
+                if not walk.counting:
+                    names = toml_key_names(self.node_text(pair.children[0]))
+                    path = _join_config_path(parent, self._toml_path(names))
+                line = pair.start_point[0] + 1
+                value = self.toml_value(pair)
+                if value is not None and value.type == "inline_table":
+                    yield ConfigEntry("object", path, line, "", parent)
+                    stack.append((iter(value.named_children), path))
+                    break
+                yield self._value_entry(value, path, line, parent, walk)
+            else:
+                stack.pop()
 
     def node_text(self, node) -> str:
         """Return the source text for a node using its byte offsets (safe for multi-byte chars)."""

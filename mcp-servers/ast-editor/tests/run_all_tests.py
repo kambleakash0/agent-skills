@@ -4865,6 +4865,1099 @@ def test_feedback_jsonc_and_indent():
         )
 
 
+def test_feedback_index_paths():
+    print(
+        "\n═══ config key paths: array indexes, and not-found errors that name the part ═══"
+    )
+
+    def where(name: str) -> str:
+        return os.path.join(TESTS_DIR, name)
+
+    karabiner = (
+        '{\n  "profiles": [\n    {\n      "name": "Default",\n'
+        '      "complex_modifications": { "rules": [] }\n    }\n  ]\n}\n'
+    )
+    root_array = '[\n  {"name": "a"},\n  {"name": "b"}\n]\n'
+    nested = '{"a": [[1, 2], [3, 4]]}\n'
+    numeric_keys = '{"1": "x", "a": ["p", "q"], "o": {"0": 1, "1": 2}}\n'
+    jsonc = (
+        '{\n  // list\n  "a": [\n    1, // one\n    2,\n    3,\n  ],\n'
+        '  "b": [\n    {"x": 1,},\n  ],\n}\n'
+    )
+    yaml_list = (
+        "a:\n  - x: 1\n    y: 2\n  - [p, q]\n  - plain # c\n1: one\nz:\n  1: v\n"
+    )
+    models = "model_list:\n  - model_name: a\n    x: 1\n  - model_name: b\n    x: 2\n"
+    toml_arrays = "a = [1, 2, 3]\nb = [{x = 1}, {x = 2}]\nm = [[1], [2]]\n"
+
+    # (label, file name, source, action, expected file text)
+    cases = [
+        (
+            "json: append_to_array through profiles.0 (Karabiner)",
+            "k.json",
+            karabiner,
+            lambda a: a.append_to_array(
+                "profiles.0.complex_modifications.rules", '{ "description": "x" }'
+            ),
+            karabiner.replace('"rules": []', '"rules": [{ "description": "x" }]'),
+        ),
+        (
+            "json: replace_value of a key in an element",
+            "k.json",
+            karabiner,
+            lambda a: a.replace_value("profiles.0.name", '"Main"'),
+            karabiner.replace('"Default"', '"Main"'),
+        ),
+        (
+            "json: add_key into an element",
+            "k.json",
+            karabiner,
+            lambda a: a.add_key("profiles.0", "x", "1"),
+            karabiner.replace('"rules": [] }\n', '"rules": [] },\n      "x": 1\n'),
+        ),
+        (
+            "json: delete_key removes an element",
+            "k.json",
+            karabiner,
+            lambda a: a.delete_key("profiles.0"),
+            '{\n  "profiles": []\n}\n',
+        ),
+        (
+            "json root array: replace_value",
+            "r.json",
+            root_array,
+            lambda a: a.replace_value("1.name", '"c"'),
+            '[\n  {"name": "a"},\n  {"name": "c"}\n]\n',
+        ),
+        (
+            "json root array: delete_key the first",
+            "r.json",
+            root_array,
+            lambda a: a.delete_key("0"),
+            '[\n  {"name": "b"}\n]\n',
+        ),
+        (
+            "json root array: delete_key -1 takes the comma before it",
+            "r.json",
+            root_array,
+            lambda a: a.delete_key("-1"),
+            '[\n  {"name": "a"}\n]\n',
+        ),
+        (
+            "json root array: add_key into an element",
+            "r.json",
+            root_array,
+            lambda a: a.add_key("1", "z", "1"),
+            '[\n  {"name": "a"},\n  {"name": "b", "z": 1}\n]\n',
+        ),
+        (
+            "json nested arrays: a.0.1",
+            "n.json",
+            nested,
+            lambda a: a.replace_value("a.0.1", "9"),
+            '{"a": [[1, 9], [3, 4]]}\n',
+        ),
+        (
+            "json nested arrays: a.-1.-1",
+            "n.json",
+            nested,
+            lambda a: a.replace_value("a.-1.-1", "0"),
+            '{"a": [[1, 2], [3, 0]]}\n',
+        ),
+        (
+            "json nested arrays: delete_key a.1.0",
+            "n.json",
+            nested,
+            lambda a: a.delete_key("a.1.0"),
+            '{"a": [[1, 2], [4]]}\n',
+        ),
+        (
+            "json nested arrays: delete_key a.1",
+            "n.json",
+            nested,
+            lambda a: a.delete_key("a.1"),
+            '{"a": [[1, 2]]}\n',
+        ),
+        (
+            "json nested arrays: append_to_array through an index",
+            "n.json",
+            nested,
+            lambda a: a.append_to_array("a.1", "5"),
+            '{"a": [[1, 2], [3, 4, 5]]}\n',
+        ),
+        (
+            "json nested arrays: remove_from_array through an index",
+            "n.json",
+            nested,
+            lambda a: a.remove_from_array("a.0", "1"),
+            '{"a": [[2], [3, 4]]}\n',
+        ),
+        (
+            "json: an integer segment on an object stays a key (replace)",
+            "nk.json",
+            numeric_keys,
+            lambda a: a.replace_value("o.1", "7"),
+            numeric_keys.replace('"1": 2', '"1": 7'),
+        ),
+        (
+            "json: an integer segment on an object stays a key (delete)",
+            "nk.json",
+            numeric_keys,
+            lambda a: a.delete_key("o.0"),
+            numeric_keys.replace('"0": 1, ', ""),
+        ),
+        (
+            "jsonc: delete_key the first element, trailing commas kept",
+            "c.json",
+            jsonc,
+            lambda a: a.delete_key("a.0"),
+            jsonc.replace("    1, // one\n", ""),
+        ),
+        (
+            "jsonc: delete_key the last element",
+            "c.json",
+            jsonc,
+            lambda a: a.delete_key("a.-1"),
+            jsonc.replace("    3,\n", ""),
+        ),
+        (
+            "jsonc: replace_value of an element",
+            "c.json",
+            jsonc,
+            lambda a: a.replace_value("a.1", "20"),
+            jsonc.replace("    2,\n", "    20,\n"),
+        ),
+        (
+            "jsonc: add_key into an element of an array",
+            "c.json",
+            jsonc,
+            lambda a: a.add_key("b.0", "y", "2"),
+            jsonc.replace('{"x": 1,}', '{"x": 1, "y": 2,}'),
+        ),
+        (
+            "jsonc: delete_key the only key of an element",
+            "c.json",
+            jsonc,
+            lambda a: a.delete_key("b.0.x"),
+            jsonc.replace('{"x": 1,}', "{}"),
+        ),
+        (
+            "jsonc: append_to_array",
+            "c.json",
+            jsonc,
+            lambda a: a.append_to_array("a", "4"),
+            jsonc.replace("    3,\n", "    3,\n    4,\n"),
+        ),
+        (
+            "yaml block sequence: replace_value of a key in an item",
+            "m.yaml",
+            models,
+            lambda a: a.replace_value("model_list.1.model_name", "c"),
+            models.replace("model_name: b", "model_name: c"),
+        ),
+        (
+            "yaml block sequence: replace_value of an item",
+            "y.yaml",
+            yaml_list,
+            lambda a: a.replace_value("a.2", "other"),
+            yaml_list.replace("plain # c", "other # c"),
+        ),
+        (
+            "yaml block sequence: replace_value of an item with a mapping",
+            "y.yaml",
+            yaml_list,
+            lambda a: a.replace_value("a.0", "k: 1\nm:\n  n: 2"),
+            yaml_list.replace("x: 1\n    y: 2\n", "k: 1\n    m:\n      n: 2\n"),
+        ),
+        (
+            "yaml block sequence: replace_value of an element of a flow sequence",
+            "y.yaml",
+            yaml_list,
+            lambda a: a.replace_value("a.1.0", "r"),
+            yaml_list.replace("[p, q]", "[r, q]"),
+        ),
+        (
+            "yaml: delete_key removes an item with all its lines",
+            "y.yaml",
+            yaml_list,
+            lambda a: a.delete_key("a.0"),
+            yaml_list.replace("  - x: 1\n    y: 2\n", ""),
+        ),
+        (
+            "yaml: delete_key removes an item with its trailing comment",
+            "y.yaml",
+            yaml_list,
+            lambda a: a.delete_key("a.-1"),
+            yaml_list.replace("  - plain # c\n", ""),
+        ),
+        (
+            "yaml: delete_key removes an element of a flow sequence",
+            "y.yaml",
+            yaml_list,
+            lambda a: a.delete_key("a.1.-1"),
+            yaml_list.replace("[p, q]", "[p]"),
+        ),
+        (
+            "yaml: delete_key the only item leaves an empty sequence",
+            "y.yaml",
+            "a:\n  - only\nb: 1\n",
+            lambda a: a.delete_key("a.0"),
+            "a: []\nb: 1\n",
+        ),
+        (
+            "yaml: delete_key the first key of an item moves the next one up",
+            "y.yaml",
+            models,
+            lambda a: a.delete_key("model_list.0.model_name"),
+            models.replace("  - model_name: a\n    x: 1\n", "  - x: 1\n"),
+        ),
+        (
+            "yaml: delete_key the last key of an item",
+            "y.yaml",
+            models,
+            lambda a: a.delete_key("model_list.1.x"),
+            models.replace("    x: 2\n", ""),
+        ),
+        (
+            "yaml: delete_key the only key of an item leaves an empty mapping",
+            "y.yaml",
+            "a:\n  - q: 1\n  - z\n",
+            lambda a: a.delete_key("a.0.q"),
+            "a:\n  - {}\n  - z\n",
+        ),
+        (
+            "yaml: delete_key an item of a nested sequence",
+            "y.yaml",
+            "a:\n  - - x\n    - y\n  - z\n",
+            lambda a: a.delete_key("a.0.0"),
+            "a:\n  - - y\n  - z\n",
+        ),
+        (
+            "yaml: add_key into an item's mapping",
+            "y.yaml",
+            models,
+            lambda a: a.add_key("model_list.0", "prio", "3"),
+            models.replace("    x: 1\n", "    x: 1\n    prio: 3\n"),
+        ),
+        (
+            "yaml: add_key into the mapping of a one-key item",
+            "y.yaml",
+            "a:\n  - q: 1\n  - z\n",
+            lambda a: a.add_key("a.0", "prio", "3"),
+            "a:\n  - q: 1\n    prio: 3\n  - z\n",
+        ),
+        (
+            "yaml: append_to_array through an index (flow)",
+            "y.yaml",
+            yaml_list,
+            lambda a: a.append_to_array("a.1", "s"),
+            yaml_list.replace("[p, q]", "[p, q, s]"),
+        ),
+        (
+            "yaml: append_to_array through an index (block)",
+            "y.yaml",
+            "a:\n  - name: x\n    rules:\n      - r1\n  - name: y\n",
+            lambda a: a.append_to_array("a.0.rules", "r2"),
+            "a:\n  - name: x\n    rules:\n      - r1\n      - r2\n  - name: y\n",
+        ),
+        (
+            "yaml: append_to_array to a sequence in an item's first line",
+            "y.yaml",
+            "a:\n  - - x\n    - y\n  - z\n",
+            lambda a: a.append_to_array("a.0", "w"),
+            "a:\n  - - x\n    - y\n    - w\n  - z\n",
+        ),
+        (
+            "yaml: remove_from_array through an index",
+            "y.yaml",
+            yaml_list,
+            lambda a: a.remove_from_array("a.1", "q"),
+            yaml_list.replace("[p, q]", "[p]"),
+        ),
+        (
+            "yaml flow sequence: replace_value -1",
+            "y.yaml",
+            "a: [1, 2, 3]\n",
+            lambda a: a.replace_value("a.-1", "9"),
+            "a: [1, 2, 9]\n",
+        ),
+        (
+            "yaml root sequence: delete_key",
+            "y.yaml",
+            "- a: 1\n- b: 2\n",
+            lambda a: a.delete_key("0"),
+            "- b: 2\n",
+        ),
+        (
+            "yaml root sequence: replace_value",
+            "y.yaml",
+            "- a: 1\n- b: 2\n",
+            lambda a: a.replace_value("1.b", "5"),
+            "- a: 1\n- b: 5\n",
+        ),
+        (
+            "yaml: edit_leading_comment on an item",
+            "y.yaml",
+            models,
+            lambda a: a.edit_leading_comment("model_list.1", "add", "# hi"),
+            models.replace("  - model_name: b", "  # hi\n  - model_name: b"),
+        ),
+        (
+            "yaml: an integer segment on a mapping stays a key",
+            "y.yaml",
+            yaml_list,
+            lambda a: a.replace_value("z.1", "w"),
+            yaml_list.replace("1: v", "1: w"),
+        ),
+        (
+            "yaml: a null item takes a value",
+            "y.yaml",
+            "a:\n  -\n  - b\n",
+            lambda a: a.replace_value("a.0", "v"),
+            "a:\n  - v\n  - b\n",
+        ),
+        (
+            "toml inline array: replace_value",
+            "t.toml",
+            toml_arrays,
+            lambda a: a.replace_value("a.1", "9"),
+            toml_arrays.replace("[1, 2, 3]", "[1, 9, 3]"),
+        ),
+        (
+            "toml inline array: replace_value -1",
+            "t.toml",
+            toml_arrays,
+            lambda a: a.replace_value("a.-1", "9"),
+            toml_arrays.replace("[1, 2, 3]", "[1, 2, 9]"),
+        ),
+        (
+            "toml inline array: delete_key",
+            "t.toml",
+            toml_arrays,
+            lambda a: a.delete_key("a.0"),
+            toml_arrays.replace("[1, 2, 3]", "[2, 3]"),
+        ),
+        (
+            "toml inline array: append_to_array through an index",
+            "t.toml",
+            toml_arrays,
+            lambda a: a.append_to_array("m.1", "3"),
+            toml_arrays.replace("[[1], [2]]", "[[1], [2, 3]]"),
+        ),
+        (
+            "toml inline array: remove_from_array through an index",
+            "t.toml",
+            toml_arrays,
+            lambda a: a.remove_from_array("m.0", "1"),
+            toml_arrays.replace("[[1], [2]]", "[[], [2]]"),
+        ),
+        (
+            "toml inline array of tables: delete_key of a key in an element",
+            "t.toml",
+            toml_arrays,
+            lambda a: a.delete_key("b.1.x"),
+            toml_arrays.replace("{x = 2}", "{}"),
+        ),
+        (
+            "toml inline array of tables: replace_value of a key in an element",
+            "t.toml",
+            toml_arrays,
+            lambda a: a.replace_value("b.0.x", "5"),
+            toml_arrays.replace("{x = 1}", "{x = 5}"),
+        ),
+        (
+            "toml inline array of tables: add_key into an element",
+            "t.toml",
+            toml_arrays,
+            lambda a: a.add_key("b.0", "y", "5"),
+            toml_arrays.replace("{x = 1}", "{x = 1, y = 5}"),
+        ),
+        (
+            "toml inline array: nested index",
+            "t.toml",
+            toml_arrays,
+            lambda a: a.replace_value("m.1.0", "7"),
+            toml_arrays.replace("[[1], [2]]", "[[1], [7]]"),
+        ),
+        (
+            "toml: edit_leading_comment on an element on a line of its own",
+            "t.toml",
+            "a = [\n  1,\n  2,\n]\n",
+            lambda a: a.edit_leading_comment("a.1", "add", "# note"),
+            "a = [\n  1,\n  # note\n  2,\n]\n",
+        ),
+        (
+            "toml: an integer segment on a table stays a key",
+            "t.toml",
+            '[t]\n1 = "x"\n',
+            lambda a: a.replace_value("t.1", '"y"'),
+            '[t]\n1 = "y"\n',
+        ),
+    ]
+    for label, name, source, action, expected in cases:
+        out = _edit_result(name, source, action)
+        _exact(f"index paths ({label})", out, expected)
+        if name != "c.json":  # JSONC: json.loads rejects its comments
+            _check_loads(f"index paths ({label})", name, out)
+
+    # An edit through an index keeps CRLF line endings.
+    for label, name, source, action, expected in [
+        (
+            "json delete_key",
+            "c.json",
+            '{"a": [\n  1,\n  2\n]}\n',
+            lambda a: a.delete_key("a.1"),
+            '{"a": [\n  1\n]}\n',
+        ),
+        (
+            "yaml delete_key",
+            "y.yaml",
+            yaml_list,
+            lambda a: a.delete_key("a.0"),
+            yaml_list.replace("  - x: 1\n    y: 2\n", ""),
+        ),
+        (
+            "yaml replace_value of an item with a mapping",
+            "y.yaml",
+            yaml_list,
+            lambda a: a.replace_value("a.0", "k: 1\nm: 2"),
+            yaml_list.replace("x: 1\n    y: 2\n", "k: 1\n    m: 2\n"),
+        ),
+        (
+            "toml replace_value",
+            "t.toml",
+            "a = [\n  1,\n  2,\n]\n",
+            lambda a: a.replace_value("a.0", "9"),
+            "a = [\n  9,\n  2,\n]\n",
+        ),
+    ]:
+        out = _edit_result(name, source, action, "\r\n")
+        _exact(f"index paths, crlf ({label})", out, expected.replace("\n", "\r\n"))
+
+    # read_symbol reads an element.
+    for label, name, source, target, expected in [
+        ("json root array", "r.json", root_array, "0.name", '"a"'),
+        (
+            "json element",
+            "k.json",
+            karabiner,
+            "profiles.-1.complex_modifications",
+            '{ "rules": [] }',
+        ),
+        ("json key '1'", "nk.json", numeric_keys, "1", '"x"'),
+        ("json element, not the key '0'", "nk.json", numeric_keys, "a.0", '"p"'),
+        ("yaml item", "y.yaml", yaml_list, "a.0", "x: 1\n    y: 2"),
+        ("yaml scalar item", "y.yaml", yaml_list, "a.2", "plain"),
+        ("yaml key 1", "y.yaml", yaml_list, "1", "one"),
+        ("yaml null item", "y.yaml", "a:\n  -\n  - b\n", "a.0", ""),
+        ("toml element", "t.toml", toml_arrays, "a.2", "3"),
+        ("toml element table", "t.toml", toml_arrays, "b.1", "{x = 2}"),
+    ]:
+        _exact(
+            f"index paths read_symbol ({label})",
+            _read_result(name, source, lambda a, t=target: a.read_symbol(t)),
+            expected,
+        )
+
+    # Python and JS/TS literal paths are not changed: an integer segment is a key.
+    check(
+        "index paths: js literal path with an integer segment is still a key",
+        _edit_result(
+            "i.js",
+            "const C = { list: [1, 2] };\n",
+            lambda a: a.replace_value("C.list.0", "9"),
+        ),
+        "REFUSED: Target 'C.list.0' not found",
+    )
+
+    # Not-found errors name the part that failed and what is there.
+    mcp = '[mcp_servers.node_repl]\ncommand = "node"\n\n[mcp_servers.other]\nk = 1\n'
+    aot = '[[bin]]\nname = "a"\n[bin.sub]\nm = 1\n\n[[bin]]\nname = "b"\n'
+    keys_25 = "{" + ", ".join(f'"k{i:02d}": {i}' for i in range(1, 26)) + "}\n"
+    keys_21 = "{" + ", ".join(f'"k{i:02d}": {i}' for i in range(1, 22)) + "}\n"
+    keys_20 = "{" + ", ".join(f'"k{i:02d}": {i}' for i in range(1, 21)) + "}\n"
+    k_first_20 = ", ".join(f"k{i:02d}" for i in range(1, 21))
+    # (label, file name, source, action, expected error)
+    errors = [
+        (
+            "json top level, replace_value",
+            "k.json",
+            karabiner,
+            lambda a: a.replace_value("profile.name", '"x"'),
+            "Key 'profile' not found at the top level of {F}; keys there: profiles",
+        ),
+        (
+            "json top level, read_symbol",
+            "k.json",
+            karabiner,
+            lambda a: a.read_symbol("profile"),
+            "Key 'profile' not found at the top level of {F}; keys there: profiles",
+        ),
+        (
+            "json top level, delete_key",
+            "k.json",
+            karabiner,
+            lambda a: a.delete_key("profile.name"),
+            "Key 'profile' not found at the top level of {F}; keys there: profiles",
+        ),
+        (
+            "json top level, add_key parent",
+            "k.json",
+            karabiner,
+            lambda a: a.add_key("profile", "x", "1"),
+            "Key 'profile' not found at the top level of {F}; keys there: profiles",
+        ),
+        (
+            "json top level, append_to_array",
+            "k.json",
+            karabiner,
+            lambda a: a.append_to_array("profile.rules", "1"),
+            "Key 'profile' not found at the top level of {F}; keys there: profiles",
+        ),
+        (
+            "json top level, remove_from_array",
+            "k.json",
+            karabiner,
+            lambda a: a.remove_from_array("profile.rules", "1"),
+            "Key 'profile' not found at the top level of {F}; keys there: profiles",
+        ),
+        (
+            "json nested key",
+            "k.json",
+            karabiner,
+            lambda a: a.delete_key("profiles.0.nope"),
+            "Key 'nope' not found under 'profiles.0' in {F}; keys there: name, complex_modifications",
+        ),
+        (
+            "json nested key, deeper path",
+            "k.json",
+            karabiner,
+            lambda a: a.replace_value("profiles.0.complex_modifications.x.y", "1"),
+            "Key 'x' not found under 'profiles.0.complex_modifications' in {F}; keys there: rules",
+        ),
+        (
+            "json key with a dot is listed quoted",
+            "d.json",
+            '{"editor.fontSize": 12, "a": 1}\n',
+            lambda a: a.delete_key("x"),
+            "Key 'x' not found at the top level of {F}; keys there: \"editor.fontSize\", a",
+        ),
+        (
+            "json no keys",
+            "d.json",
+            "{}\n",
+            lambda a: a.delete_key("x"),
+            "Key 'x' not found at the top level of {F}; no keys there",
+        ),
+        (
+            "json 20 keys are all listed",
+            "d.json",
+            keys_20,
+            lambda a: a.delete_key("x"),
+            f"Key 'x' not found at the top level of {{F}}; keys there: {k_first_20}",
+        ),
+        (
+            "json 21 keys: one more",
+            "d.json",
+            keys_21,
+            lambda a: a.delete_key("x"),
+            f"Key 'x' not found at the top level of {{F}}; keys there: {k_first_20}, ... (1 more)",
+        ),
+        (
+            "json 25 keys: five more",
+            "d.json",
+            keys_25,
+            lambda a: a.read_symbol("x"),
+            f"Key 'x' not found at the top level of {{F}}; keys there: {k_first_20}, ... (5 more)",
+        ),
+        (
+            "json index out of range",
+            "k.json",
+            karabiner,
+            lambda a: a.delete_key("profiles.5"),
+            "Index 5 is out of range for 'profiles' (1 item)",
+        ),
+        (
+            "json negative index out of range",
+            "k.json",
+            nested,
+            lambda a: a.replace_value("a.-3", "1"),
+            "Index -3 is out of range for 'a' (2 items)",
+        ),
+        (
+            "json index out of range, nested array",
+            "n.json",
+            nested,
+            lambda a: a.read_symbol("a.1.2"),
+            "Index 2 is out of range for 'a.1' (2 items)",
+        ),
+        (
+            "json root array index out of range",
+            "r.json",
+            root_array,
+            lambda a: a.delete_key("2"),
+            "Index 2 is out of range for the top level of {F} (2 items)",
+        ),
+        (
+            "json non-numeric segment on an array",
+            "k.json",
+            karabiner,
+            lambda a: a.read_symbol("profiles.name"),
+            "'profiles' is an array (1 item): use an index such as 'profiles.0'",
+        ),
+        (
+            "json non-numeric segment on an array, nested",
+            "n.json",
+            nested,
+            lambda a: a.read_symbol("a.0.x"),
+            "'a.0' is an array (2 items): use an index such as 'a.0.0'",
+        ),
+        (
+            "json quoted integer segment on an array is a key",
+            "nk.json",
+            numeric_keys,
+            lambda a: a.read_symbol('a."0"'),
+            "'a' is an array (2 items): use an index such as 'a.0'",
+        ),
+        (
+            "json root array, non-numeric segment",
+            "r.json",
+            root_array,
+            lambda a: a.read_symbol("name"),
+            "The top level of {F} is an array (2 items): use an index such as '0'",
+        ),
+        (
+            "json segment below a string",
+            "k.json",
+            karabiner,
+            lambda a: a.read_symbol("profiles.0.name.x"),
+            "'name' under 'profiles.0' is a string, not an object",
+        ),
+        (
+            "json segment below a number",
+            "n.json",
+            nested,
+            lambda a: a.read_symbol("a.0.0.x"),
+            "'a.0.0' is a number, not an object",
+        ),
+        (
+            "json add_key: parent below a scalar",
+            "k.json",
+            karabiner,
+            lambda a: a.add_key("profiles.0.name.x", "k", "1"),
+            "'name' under 'profiles.0' is a string, not an object",
+        ),
+        (
+            "yaml top level",
+            "m.yaml",
+            models,
+            lambda a: a.replace_value("models.0.x", "1"),
+            "Key 'models' not found at the top level of {F}; keys there: model_list",
+        ),
+        (
+            "yaml add_key parent",
+            "m.yaml",
+            models,
+            lambda a: a.add_key("models.0", "k", "1"),
+            "Key 'models' not found at the top level of {F}; keys there: model_list",
+        ),
+        (
+            "yaml nested key in an item",
+            "m.yaml",
+            models,
+            lambda a: a.delete_key("model_list.0.nope"),
+            "Key 'nope' not found under 'model_list.0' in {F}; keys there: model_name, x",
+        ),
+        (
+            "yaml index out of range",
+            "m.yaml",
+            models,
+            lambda a: a.replace_value("model_list.2.x", "1"),
+            "Index 2 is out of range for 'model_list' (2 items)",
+        ),
+        (
+            "yaml non-numeric segment on a sequence",
+            "m.yaml",
+            models,
+            lambda a: a.read_symbol("model_list.x"),
+            "'model_list' is an array (2 items): use an index such as 'model_list.0'",
+        ),
+        (
+            "yaml segment below a scalar",
+            "m.yaml",
+            models,
+            lambda a: a.read_symbol("model_list.0.model_name.z"),
+            "'model_name' under 'model_list.0' is a string, not an object",
+        ),
+        (
+            "yaml segment below a null",
+            "m.yaml",
+            "a:\nb: 1\n",
+            lambda a: a.read_symbol("a.x"),
+            "'a' is null, not an object",
+        ),
+        (
+            "yaml append_to_array",
+            "m.yaml",
+            models,
+            lambda a: a.append_to_array("model_list.0.nope", "1"),
+            "Key 'nope' not found under 'model_list.0' in {F}; keys there: model_name, x",
+        ),
+        (
+            "yaml flow sequence index out of range",
+            "m.yaml",
+            "a: [1, 2]\n",
+            lambda a: a.delete_key("a.2"),
+            "Index 2 is out of range for 'a' (2 items)",
+        ),
+        (
+            "yaml flow mapping key",
+            "m.yaml",
+            "a: {x: 1, y: 2}\n",
+            lambda a: a.delete_key("a.z"),
+            "Key 'z' not found under 'a' in {F}; keys there: x, y",
+        ),
+        (
+            "yaml edit_leading_comment",
+            "m.yaml",
+            models,
+            lambda a: a.edit_leading_comment("model_list.0.nope", "add", "# c"),
+            "Key 'nope' not found under 'model_list.0' in {F}; keys there: model_name, x",
+        ),
+        (
+            "yaml document that gets furthest",
+            "m.yaml",
+            "x: 1\n---\nlist:\n  - a\n",
+            lambda a: a.read_symbol("list.3"),
+            "Index 3 is out of range for 'list' (1 item)",
+        ),
+        (
+            "toml nested key (reported)",
+            "c.toml",
+            mcp,
+            lambda a: a.delete_key("mcp_servers.nope.command"),
+            "Key 'nope' not found under 'mcp_servers' in {F}; keys there: node_repl, other",
+        ),
+        (
+            "toml key in a table",
+            "c.toml",
+            mcp,
+            lambda a: a.delete_key("mcp_servers.node_repl.nope"),
+            "Key 'nope' not found under 'mcp_servers.node_repl' in {F}; keys there: command",
+        ),
+        (
+            "toml top level lists tables and keys",
+            "c.toml",
+            'a = 1\n\n[t.u]\nk = 1\n\n[x."y.z"]\nk = 1\n',
+            lambda a: a.replace_value("nope", "1"),
+            "Key 'nope' not found at the top level of {F}; keys there: a, t, x",
+        ),
+        (
+            "toml quoted key with a dot is listed quoted",
+            "c.toml",
+            '[x."y.z"]\nk = 1\n',
+            lambda a: a.read_symbol("x.nope"),
+            "Key 'nope' not found under 'x' in {F}; keys there: \"y.z\"",
+        ),
+        (
+            "toml add_key parent",
+            "c.toml",
+            mcp,
+            lambda a: a.add_key("mcp_servers.nope", "k", "1"),
+            "Key 'nope' not found under 'mcp_servers' in {F}; keys there: node_repl, other",
+        ),
+        (
+            "toml key of an inline table",
+            "c.toml",
+            "t = { a = 1, b = 2 }\n",
+            lambda a: a.delete_key("t.c"),
+            "Key 'c' not found under 't' in {F}; keys there: a, b",
+        ),
+        (
+            "toml index out of range",
+            "c.toml",
+            toml_arrays,
+            lambda a: a.delete_key("a.3"),
+            "Index 3 is out of range for 'a' (3 items)",
+        ),
+        (
+            "toml non-numeric segment on an inline array",
+            "c.toml",
+            toml_arrays,
+            lambda a: a.read_symbol("a.x"),
+            "'a' is an array (3 items): use an index such as 'a.0'",
+        ),
+        (
+            "toml key in an element of an array of inline tables",
+            "c.toml",
+            toml_arrays,
+            lambda a: a.read_symbol("b.0.nope"),
+            "Key 'nope' not found under 'b.0' in {F}; keys there: x",
+        ),
+        (
+            "toml segment below a scalar",
+            "c.toml",
+            mcp,
+            lambda a: a.read_symbol("mcp_servers.node_repl.command.z"),
+            "'command' under 'mcp_servers.node_repl' is a string, not an object",
+        ),
+        (
+            "toml append_to_array",
+            "c.toml",
+            mcp,
+            lambda a: a.append_to_array("mcp_servers.nope.args", '"x"'),
+            "Key 'nope' not found under 'mcp_servers' in {F}; keys there: node_repl, other",
+        ),
+        (
+            "toml edit_leading_comment",
+            "c.toml",
+            mcp,
+            lambda a: a.edit_leading_comment("mcp_servers.nope.command", "add", "# c"),
+            "Key 'nope' not found under 'mcp_servers' in {F}; keys there: node_repl, other",
+        ),
+        (
+            "toml name on an array of tables",
+            "c.toml",
+            aot,
+            lambda a: a.read_symbol("bin.name"),
+            "'bin' has 2 tables: use an index such as 'bin.0'",
+        ),
+        (
+            "toml key in an element of an array of tables",
+            "c.toml",
+            aot,
+            lambda a: a.delete_key("bin.0.nope"),
+            "Key 'nope' not found under 'bin.0' in {F}; keys there: name, sub",
+        ),
+        (
+            "toml key in the last element of an array of tables",
+            "c.toml",
+            aot,
+            lambda a: a.replace_value("bin.-1.nope", "1"),
+            "Key 'nope' not found under 'bin.1' in {F}; keys there: name",
+        ),
+        (
+            "toml name on an array of tables in an element",
+            "c.toml",
+            "[[a]]\nx = 1\n[[a.b]]\ny = 1\n",
+            lambda a: a.read_symbol("a.0.b.y"),
+            "'a.0.b' has 1 table: use an index such as 'a.0.b.0'",
+        ),
+        (
+            "toml path by the names a [table] header below an array spells",
+            "c.toml",
+            aot,
+            lambda a: a.read_symbol("bin.sub.zz"),
+            "Key 'zz' not found under 'bin.sub' in {F}; keys there: m",
+        ),
+        (
+            "toml pair found by its header's names is no miss",
+            "c.toml",
+            aot,
+            lambda a: a.append_to_array("bin.sub.m", "1"),
+            "TOML array at 'bin.sub.m' not found",
+        ),
+        (
+            "toml index with a leading zero is a name",
+            "c.toml",
+            aot,
+            lambda a: a.delete_key("bin.00"),
+            "'bin' has 2 tables: use an index such as 'bin.0'",
+        ),
+        (
+            "toml -0 is a name",
+            "c.toml",
+            aot,
+            lambda a: a.read_symbol("bin.-0.name"),
+            "'bin' has 2 tables: use an index such as 'bin.0'",
+        ),
+        (
+            "toml out-of-range index after a quoted name",
+            "c.toml",
+            '[["a.b"]]\nx = 1\n',
+            lambda a: a.read_symbol('"a.b".2'),
+            "'\"a.b\"' has 1 table; index 2 is out of range",
+        ),
+    ]
+    for label, name, source, action, message in errors:
+        _exact(
+            f"index paths error ({label})",
+            _edit_result(name, source, action),
+            "REFUSED: " + message.replace("{F}", where(name)),
+        )
+
+    # An item written with no value (`-`) takes a value of several lines: its
+    # later lines hang under the text after the dash, also when the dash ends
+    # its line (and with CRLF line breaks).
+    for label, source, target, value, expected in [
+        (
+            "first item",
+            "a:\n  -\n  - x\n",
+            "a.0",
+            "k: v\nj: 2",
+            "a:\n  - k: v\n    j: 2\n  - x\n",
+        ),
+        (
+            "only item",
+            "a:\n  -\n",
+            "a.0",
+            "k: v\nj: [1, 2]",
+            "a:\n  - k: v\n    j: [1, 2]\n",
+        ),
+        (
+            "last item before a key",
+            "a:\n  - x\n  -\nb: 1\n",
+            "a.1",
+            "k: v\nk2: 1",
+            "a:\n  - x\n  - k: v\n    k2: 1\nb: 1\n",
+        ),
+        (
+            "nested sequence",
+            "a:\n  -\n  - x\n",
+            "a.0",
+            "- p\n- q",
+            "a:\n  - - p\n    - q\n  - x\n",
+        ),
+    ]:
+        _exact(
+            f"index paths: replace_value of an empty yaml item ({label})",
+            _edit_result(
+                "e.yaml", source, lambda a, t=target, v=value: a.replace_value(t, v)
+            ),
+            expected,
+        )
+    _exact(
+        "index paths: replace_value of an empty yaml item (CRLF)",
+        _edit_result(
+            "e.yaml",
+            "a:\n  -\n  - x\n",
+            lambda a: a.replace_value("a.0", "k: v\nj: 2"),
+            newline="\r\n",
+        ),
+        "a:\r\n  - k: v\r\n    j: 2\r\n  - x\r\n",
+    )
+
+    # Deleting a YAML item takes its own lines and trailing comment, not the
+    # comment lines above what follows it.
+    for label, source, target, expected in [
+        (
+            "mapping item, comment before the next item",
+            "s:\n  - a: 1\n  # about c\n  - c: 3\n",
+            "s.0",
+            "s:\n  # about c\n  - c: 3\n",
+        ),
+        (
+            "mapping item with blank lines around the comment",
+            "s:\n  - a: 1\n    b: 2\n\n  # about c\n\n  - c: 3\n",
+            "s.0",
+            "s:\n\n  # about c\n\n  - c: 3\n",
+        ),
+        (
+            "nested mapping item",
+            "s:\n  - m:\n      n: 1\n  # about y\n  - y\n",
+            "s.0",
+            "s:\n  # about y\n  - y\n",
+        ),
+        (
+            "last item before a dedented key",
+            "s:\n  - a: 1\n    b: 2\n  # tail\nt: 1\n",
+            "s.-1",
+            "s: []\n  # tail\nt: 1\n",
+        ),
+        (
+            "scalar item",
+            "s:\n  - x # own\n  # about y\n  - y\n",
+            "s.0",
+            "s:\n  # about y\n  - y\n",
+        ),
+    ]:
+        _exact(
+            f"index paths: delete_key of a yaml item ({label})",
+            _edit_result("d.yaml", source, lambda a, t=target: a.delete_key(t)),
+            expected,
+        )
+    _exact(
+        "index paths: remove_from_array of a yaml item keeps the next comment",
+        _edit_result(
+            "d.yaml",
+            "s:\n  - {a: 1}\n  # about c\n  - c\n",
+            lambda a: a.remove_from_array("s", "{a: 1}"),
+        ),
+        "s:\n  # about c\n  - c\n",
+    )
+
+    # The first key of a list item goes with its line; the comment lines
+    # between it and the next key stay.
+    _exact(
+        "index paths: delete_key of the first key of a yaml item keeps the comment",
+        _edit_result(
+            "d.yaml",
+            "- a: 1 # tc\n  # between\n  b: 2\n",
+            lambda a: a.delete_key("0.a"),
+        ),
+        "- # between\n  b: 2\n",
+    )
+
+    # depth="signature" gives the same not-found text as depth="full".
+    for label, name, source, target, message in [
+        (
+            "json key",
+            "s.json",
+            '{"a": [1]}',
+            "nope.x",
+            "Key 'nope' not found at the top level of {F}; keys there: a",
+        ),
+        (
+            "json index",
+            "s.json",
+            '{"a": [1]}',
+            "a.5",
+            "Index 5 is out of range for 'a' (1 item)",
+        ),
+        (
+            "yaml key",
+            "s.yaml",
+            "a: [1]\n",
+            "nope",
+            "Key 'nope' not found at the top level of {F}; keys there: a",
+        ),
+        (
+            "toml key",
+            "s.toml",
+            "a = [1]\n",
+            "nope",
+            "Key 'nope' not found at the top level of {F}; keys there: a",
+        ),
+    ]:
+        _exact(
+            f"index paths: read_symbol signature not found ({label})",
+            _edit_result(
+                name, source, lambda a, t=target: a.read_symbol(t, depth="signature")
+            ),
+            "REFUSED: " + message.replace("{F}", where(name)),
+        )
+
+    # An entry that shares its list item's line is refused a leading comment
+    # with a reason that fits.
+    check(
+        "index paths: edit_leading_comment on a key beside the item's dash",
+        _edit_result(
+            "m.yaml",
+            models,
+            lambda a: a.edit_leading_comment("model_list.0.model_name", "add", "# c"),
+        ),
+        "REFUSED: 'model_list.0.model_name' does not start its line (it shares the "
+        "line of a list item's dash",
+    )
+
+    # An empty target is the root, not a key named '""': the old message stays.
+    check(
+        "index paths: append_to_array with an empty target",
+        _edit_result("e.json", '{"a": 1}\n', lambda a: a.append_to_array("", "1")),
+        "REFUSED: JSON array at '' not found",
+    )
+
+
 def test_feedback_expression_bodies():
     print(
         "\n═══ replace_in_body and delete_in_body in a body that is one expression ═══"
@@ -6798,6 +7891,474 @@ def test_feedback_js_arrays():
             _edit_result("c.ts", source, append(target, "1")),
             fragment,
         )
+
+
+def test_feedback_config_outline():
+    print("\n═══ list_symbols on JSON, YAML and TOML files: key paths ═══")
+
+    def lines(*items):
+        return "\n".join(items)
+
+    def outline(name, source):
+        return _read_result(name, source, lambda a: a.list_symbols())
+
+    def listed_paths(text):
+        """The paths of the lines of an outline (`<kind> <path> (line N...)`)."""
+        paths = []
+        for line in text.split("\n"):
+            if line.startswith(("... ", "(")):
+                continue
+            body = line.split(" ", 1)[1]
+            paths.append(body[: body.rindex(" (line ")])
+        return paths
+
+    def resolve_all(label, name, source):
+        """Every listed path is a target read_symbol finds."""
+        path = _write_temp(name, source)
+        try:
+            app = Applier(path)
+            failures = []
+            for target in listed_paths(app.list_symbols()):
+                try:
+                    Applier(path).read_symbol(target)
+                except ApplierError as e:
+                    failures.append(f"{target}: {e}")
+            _exact(
+                f"config outline: every listed path resolves ({label})",
+                "\n".join(failures),
+                "",
+            )
+        finally:
+            os.remove(path)
+
+    # ── TOML, like ~/.codex/config.toml ──
+    toml = (
+        'model = "gpt-5"\n'  # 1
+        'approval_policy = "never"\n'  # 2
+        "a.b = 1\n"  # 3
+        'tags = ["x", "y", "z"]\n'  # 4
+        'profile = { name = "p", opts = { fast = true }, list = [1, 2] }\n'  # 5
+        '"dotted.key" = 1\n'  # 6
+        "\n"  # 7
+        "[mcp_servers.node_repl]\n"  # 8
+        'command = "node"\n'  # 9
+        'args = ["--a", "--b"]\n'  # 10
+        "\n"  # 11
+        "[mcp_servers.node_repl.env]\n"  # 12
+        'HOME = "/x"\n'  # 13
+        "\n"  # 14
+        "[tools.web.search]\n"  # 15
+        "enabled = true\n"  # 16
+        "\n"  # 17
+        "[[hooks]]\n"  # 18
+        'name = "a"\n'  # 19
+        "[hooks.extra]\n"  # 20
+        "x = 1\n"  # 21
+        "[[hooks]]\n"  # 22
+        'name = "b"\n'  # 23
+        "\n"  # 24
+        "[ \"my.table\" . 'q r' ]\n"  # 25
+        "v = 1\n"  # 26
+    )
+    toml_expected = lines(
+        "key model (line 1)",
+        "key approval_policy (line 2)",
+        "key a.b (line 3)",
+        "array tags (line 4, 3 items)",
+        "object profile (line 5)",
+        "key profile.name (line 5)",
+        "object profile.opts (line 5)",
+        "key profile.opts.fast (line 5)",
+        "array profile.list (line 5, 2 items)",
+        'key "dotted.key" (line 6)',
+        "object mcp_servers (line 8)",
+        "object mcp_servers.node_repl (line 8)",
+        "key mcp_servers.node_repl.command (line 9)",
+        "array mcp_servers.node_repl.args (line 10, 2 items)",
+        "object mcp_servers.node_repl.env (line 12)",
+        "key mcp_servers.node_repl.env.HOME (line 13)",
+        "object tools (line 15)",
+        "object tools.web (line 15)",
+        "object tools.web.search (line 15)",
+        "key tools.web.search.enabled (line 16)",
+        "array hooks (line 18, 2 tables)",
+        'object "my.table" (line 25)',
+        'object "my.table".q r (line 25)',
+        'key "my.table".q r.v (line 26)',
+    )
+    _exact("config outline: toml", outline("o.toml", toml), toml_expected)
+    resolve_all("toml", "o.toml", toml)
+    _exact(
+        "config outline: toml table is read from its header",
+        _read_result("o.toml", toml, lambda a: a.read_symbol("mcp_servers.node_repl")),
+        '[mcp_servers.node_repl]\ncommand = "node"\nargs = ["--a", "--b"]\n\n'
+        '[mcp_servers.node_repl.env]\nHOME = "/x"',
+    )
+    _exact(
+        "config outline: toml implicit parent reads its tables",
+        _read_result("o.toml", toml, lambda a: a.read_symbol("tools")),
+        "[tools.web.search]\nenabled = true",
+    )
+    _exact(
+        "config outline: toml array of tables reads each element",
+        _read_result("o.toml", toml, lambda a: a.read_symbol("hooks")),
+        '[[hooks]]\nname = "a"\n[hooks.extra]\nx = 1\n[[hooks]]\nname = "b"',
+    )
+    _exact(
+        "config outline: toml explicit table after its subtable is listed once",
+        outline("o.toml", "[a.b]\nx = 1\n\n[a]\ny = 2\n"),
+        "object a (line 1)\nobject a.b (line 1)\nkey a.b.x (line 2)\nkey a.y (line 5)",
+    )
+    _exact(
+        "config outline: toml single array table, single item",
+        outline("o.toml", "[[t]]\nk = 1\n\nl = [1]\n"),
+        "array t (line 1, 1 table)",
+    )
+    _exact("config outline: toml empty", outline("o.toml", ""), "(no keys found)")
+    _exact(
+        "config outline: toml comments only",
+        outline("o.toml", "# nothing\n"),
+        "(no keys found)",
+    )
+
+    # ── JSON ──
+    json_src = (
+        "{\n"  # 1
+        '  "name": "pkg",\n'  # 2
+        '  "version": "1.0.0",\n'  # 3
+        '  "editor.fontSize": 14,\n'  # 4
+        '  "scripts": {\n'  # 5
+        '    "build": "tsc",\n'  # 6
+        '    "a.b": { "c": null }\n'  # 7
+        "  },\n"  # 8
+        '  "profiles": [\n'  # 9
+        '    { "id": 1 },\n'  # 10
+        '    { "id": 2 },\n'  # 11
+        "    3\n"  # 12
+        "  ],\n"  # 13
+        '  "empty": {},\n'  # 14
+        '  "none": [],\n'  # 15
+        '  "one": [1],\n'  # 16
+        '  "esc\\"aped": true,\n'  # 17
+        '  "": 0,\n'  # 18
+        '  " padded ": 1,\n'  # 19
+        '  "caf\\u00e9": 2,\n'  # 20
+        '  "\\"quoted": 3\n'  # 21
+        "}\n"
+    )
+    json_expected = lines(
+        "key name (line 2)",
+        "key version (line 3)",
+        'key "editor.fontSize" (line 4)',
+        "object scripts (line 5)",
+        "key scripts.build (line 6)",
+        'object scripts."a.b" (line 7)',
+        'key scripts."a.b".c (line 7)',
+        "array profiles (line 9, 3 items)",
+        "object empty (line 14)",
+        "array none (line 15, 0 items)",
+        "array one (line 16, 1 item)",
+        'key esc"aped (line 17)',
+        'key "" (line 18)',
+        'key " padded " (line 19)',
+        "key café (line 20)",
+        'key "\\"quoted" (line 21)',
+    )
+    _exact("config outline: json", outline("o.json", json_src), json_expected)
+    resolve_all("json", "o.json", json_src)
+    _exact(
+        "config outline: json path reads its value",
+        _read_result("o.json", json_src, lambda a: a.read_symbol('scripts."a.b".c')),
+        "null",
+    )
+
+    jsonc = (
+        "// settings\n"  # 1
+        "{\n"  # 2
+        "  /* block */\n"  # 3
+        '  "editor.tabSize": 2, // trailing\n'  # 4
+        '  "files": {\n'  # 5
+        '    "exclude": { "**/.git": true, },\n'  # 6
+        "    // note\n"  # 7
+        '    "watch": [1, 2, 3,],\n'  # 8
+        "  },\n"  # 9
+        '  "last": null,\n'  # 10
+        "}\n"
+    )
+    _exact(
+        "config outline: jsonc with comments and trailing commas",
+        outline("o.json", jsonc),
+        lines(
+            'key "editor.tabSize" (line 4)',
+            "object files (line 5)",
+            "object files.exclude (line 6)",
+            'key files.exclude."**/.git" (line 6)',
+            "array files.watch (line 8, 3 items)",
+            "key last (line 10)",
+        ),
+    )
+    resolve_all("jsonc", "o.json", jsonc)
+    _exact(
+        "config outline: json root array",
+        outline("o.json", '[\n  {"a": 1},\n  2\n]\n'),
+        "array (top level, 2 items)",
+    )
+    _exact(
+        "config outline: json root array, one item",
+        outline("o.json", "[1]"),
+        "array (top level, 1 item)",
+    )
+    _exact("config outline: json empty file", outline("o.json", ""), "(no keys found)")
+    _exact(
+        "config outline: json empty object", outline("o.json", "{}"), "(no keys found)"
+    )
+    _exact(
+        "config outline: json comments only",
+        outline("o.json", "// x\n"),
+        "(no keys found)",
+    )
+    _exact(
+        "config outline: json scalar root", outline("o.json", "42"), "(no keys found)"
+    )
+
+    # ── YAML ──
+    yaml_src = (
+        "# config\n"  # 1
+        "name: app\n"  # 2
+        "base: &base\n"  # 3
+        "  x: 1\n"  # 4
+        "  y:\n"  # 5
+        "    deep: true\n"  # 6
+        "services:\n"  # 7
+        "  web:\n"  # 8
+        "    image: nginx\n"  # 9
+        "    ports:\n"  # 10
+        '      - "80:80"\n'  # 11
+        '      - "443:443"\n'  # 12
+        "    env: [A, B, C]\n"  # 13
+        "    opts: {k: v, 'q.r': [1], z}\n"  # 14
+        "  db: !!map\n"  # 15
+        "    size: 3\n"  # 16
+        "merged:\n"  # 17
+        "  <<: *base\n"  # 18
+        "  extra: 1\n"  # 19
+        "empty:\n"  # 20
+        "list_of_maps:\n"  # 21
+        "  - a: 1\n"  # 22
+        "  - b: 2\n"  # 23
+        '"quoted.key": yes\n'  # 24
+        "'it''s': 1\n"  # 25
+        "---\n"  # 26
+        "second: doc\n"  # 27
+    )
+    yaml_expected = lines(
+        "key name (line 2)",
+        "object base (line 3)",
+        "key base.x (line 4)",
+        "object base.y (line 5)",
+        "key base.y.deep (line 6)",
+        "object services (line 7)",
+        "object services.web (line 8)",
+        "key services.web.image (line 9)",
+        "array services.web.ports (line 10, 2 items)",
+        "array services.web.env (line 13, 3 items)",
+        "object services.web.opts (line 14)",
+        "key services.web.opts.k (line 14)",
+        'array services.web.opts."q.r" (line 14, 1 item)',
+        "key services.web.opts.z (line 14)",
+        "object services.db (line 15)",
+        "key services.db.size (line 16)",
+        "object merged (line 17)",
+        "key merged.<< (line 18)",
+        "key merged.extra (line 19)",
+        "key empty (line 20)",
+        "array list_of_maps (line 21, 2 items)",
+        'key "quoted.key" (line 24)',
+        "key it's (line 25)",
+    )
+    _exact("config outline: yaml", outline("o.yaml", yaml_src), yaml_expected)
+    resolve_all("yaml", "o.yaml", yaml_src)
+    _exact(
+        "config outline: yml extension",
+        outline("o.yml", "a:\n  b: 1\n"),
+        "object a (line 1)\nkey a.b (line 2)",
+    )
+    _exact(
+        "config outline: yaml root array",
+        outline("o.yaml", "- a: 1\n- b\n- c\n"),
+        "array (top level, 3 items)",
+    )
+    _exact(
+        "config outline: yaml root flow mapping",
+        outline("o.yaml", "{a: 1, b: {c: [1, 2]}}\n"),
+        "key a (line 1)\nobject b (line 1)\narray b.c (line 1, 2 items)",
+    )
+    _exact("config outline: yaml empty file", outline("o.yaml", ""), "(no keys found)")
+    _exact(
+        "config outline: yaml comments only",
+        outline("o.yaml", "# x\n"),
+        "(no keys found)",
+    )
+    _exact(
+        "config outline: yaml scalar root",
+        outline("o.yaml", "just text\n"),
+        "(no keys found)",
+    )
+
+    # ── The cap: 300 lines, the rest counted ──
+    n = 1000
+    flat = "{" + ", ".join(f'"k{i}": {i}' for i in range(n)) + "}"
+    flat_out = outline("o.json", flat).split("\n")
+    _exact("config outline: cap, 300 key lines and one more", str(len(flat_out)), "301")
+    _exact("config outline: cap, first line", flat_out[0], "key k0 (line 1)")
+    _exact("config outline: cap, last key line", flat_out[299], "key k299 (line 1)")
+    _exact(
+        "config outline: cap, ending",
+        flat_out[300],
+        "... (700 more keys; read a part with read_symbol('k300'))",
+    )
+    _exact(
+        "config outline: exactly 300 keys is not cut",
+        str(
+            len(
+                outline(
+                    "o.json", "{" + ", ".join(f'"k{i}": 0' for i in range(300)) + "}"
+                ).split("\n")
+            )
+        ),
+        "300",
+    )
+    _exact(
+        "config outline: 301 keys is cut",
+        outline(
+            "o.json", "{" + ", ".join(f'"k{i}": 0' for i in range(301)) + "}"
+        ).split("\n")[-1],
+        "... (1 more key; read a part with read_symbol('k300'))",
+    )
+    # Cut inside an object: the hint is the object being cut.
+    pkgs = (
+        '{"name": "x", "packages": {'
+        + ", ".join(f'"node_modules/p{i}": {{"v": {i}}}' for i in range(400))
+        + "}}"
+    )
+    pkg_out = outline("o.json", pkgs).split("\n")
+    _exact("config outline: nested cap, 300 lines and a note", str(len(pkg_out)), "301")
+    _exact(
+        "config outline: nested cap, ending",
+        pkg_out[300],
+        "... (502 more keys; read a part with read_symbol('packages'))",
+    )
+    toml_big = "".join(f"[t{i}]\nv = {i}\n" for i in range(200))
+    toml_big_out = outline("o.toml", toml_big).split("\n")
+    _exact(
+        "config outline: toml cap, last line",
+        toml_big_out[299],
+        "key t149.v (line 300)",
+    )
+    _exact(
+        "config outline: toml cap, ending",
+        toml_big_out[-1],
+        "... (100 more keys; read a part with read_symbol('t150'))",
+    )
+    yaml_big = "".join(f"k{i}: {{a: 1}}\n" for i in range(200))
+    yaml_big_out = outline("o.yaml", yaml_big).split("\n")
+    _exact(
+        "config outline: yaml cap, ending",
+        yaml_big_out[-1],
+        "... (100 more keys; read a part with read_symbol('k150'))",
+    )
+    resolve_all("capped json", "o.json", flat)
+    resolve_all("capped toml", "o.toml", toml_big)
+
+    # The cap does not make the work grow faster than the file: ten times the
+    # keys take well under thirty times as long (a quadratic one, a hundred).
+    def best_time(name, source):
+        path = _write_temp(name, source)
+        best = None
+        try:
+            for _ in range(3):
+                start = time.perf_counter()
+                Applier(path).list_symbols()
+                elapsed = time.perf_counter() - start
+                best = elapsed if best is None else min(best, elapsed)
+        finally:
+            os.remove(path)
+        return best
+
+    def sized(kind, count):
+        if kind == "json":
+            return (
+                "{" + ", ".join(f'"k{i}": {{"v": [{i}]}}' for i in range(count)) + "}"
+            )
+        if kind == "yaml":
+            return "".join(f"k{i}:\n  v: [{i}]\n" for i in range(count))
+        return "".join(f"[k{i}]\nv = [{i}]\n" for i in range(count))
+
+    for kind in ("json", "yaml", "toml"):
+        small = best_time(f"o.{kind}", sized(kind, 3000))
+        large = best_time(f"o.{kind}", sized(kind, 30000))
+        check(
+            f"config outline: {kind} time grows with the file, not faster",
+            "linear"
+            if large < 30 * max(small, 0.002)
+            else f"{small:.4f}s -> {large:.4f}s",
+            "linear",
+        )
+
+    # Source files list as before.
+    _exact(
+        "config outline: source files unchanged",
+        outline("o.py", "def f():\n    pass\n"),
+        "function f (line 1)",
+    )
+
+    # A key written twice is listed once, with the first one's contents: the
+    # lookups of targets only reach the first.
+    dup_json = '{"a": {"x": 1}, "b": 1, "a": {"y": 2}, "b": [1]}'
+    _exact(
+        "config outline: json repeated key is listed once",
+        outline("o.json", dup_json),
+        "object a (line 1)\nkey a.x (line 1)\nkey b (line 1)",
+    )
+    resolve_all("json repeated keys", "o.json", dup_json)
+    dup_yaml = "a: 1\nb:\n  c: 1\n  c: 2\nb:\n  d: 2\na: 3\n"
+    _exact(
+        "config outline: yaml repeated key is listed once",
+        outline("o.yaml", dup_yaml),
+        "key a (line 1)\nobject b (line 2)\nkey b.c (line 3)",
+    )
+    resolve_all("yaml repeated keys", "o.yaml", dup_yaml)
+    # Past the cap the repeated keys are still not counted.
+    dup_big = (
+        "{"
+        + ", ".join(f'"k{i}": 0' for i in range(400))
+        + ", "
+        + ", ".join(f'"k{i}": 1' for i in range(400))
+        + "}"
+    )
+    _exact(
+        "config outline: cap does not count repeated keys",
+        outline("o.json", dup_big).split("\n")[-1],
+        "... (100 more keys; read a part with read_symbol('k300'))",
+    )
+
+    # An [[array]] inside an [[array]] element is one array per element: it
+    # is left out, as the [tables] there are.
+    nested_arrays = (
+        "[[a]]\nx = 1\n[[a.b]]\ny = 1\n[[a]]\nx = 2\n[[a.b]]\ny = 2\n"
+        "[[a.b]]\ny = 3\n[a.c.d]\nz = 1\n"
+    )
+    _exact(
+        "config outline: toml array inside an array element is left out",
+        outline("o.toml", nested_arrays),
+        "array a (line 1, 2 tables)",
+    )
+    resolve_all("toml nested arrays", "o.toml", nested_arrays)
+    _exact(
+        "config outline: toml array under a plain table is listed",
+        outline("o.toml", "[t]\nx = 1\n[[t.b]]\ny = 1\n[[t.b]]\ny = 2\n"),
+        "object t (line 1)\nkey t.x (line 2)\narray t.b (line 3, 2 tables)",
+    )
 
 
 def test_get_signature():
@@ -9260,6 +10821,638 @@ def test_feedback_ts_import_types():
             ),
             "syntax error",
         )
+
+
+def test_feedback_toml_tables():
+    print("\n═══ TOML tables: delete_key, [[array]] elements by index, add_key ═══")
+
+    def run(src, action, newline="\n"):
+        return _edit_result("t_tt.toml", src, action, newline)
+
+    def deleted(label, src, target, expected, newline="\n"):
+        _exact(
+            f"delete_key {target!r}: {label}",
+            run(src, lambda a: a.delete_key(target), newline),
+            expected.replace("\n", newline),
+        )
+
+    def read(src, target):
+        out: list[str] = []
+        run(src, lambda a: out.append(a.read_symbol(target)))
+        return out[0] if out else "<refused>"
+
+    # The user's ~/.codex/config.toml shape.
+    codex = (
+        'model = "gpt-5"\n'
+        'notify = ["notify-send", "done"]\n'
+        "\n"
+        "# Node REPL\n"
+        "[mcp_servers.node_repl]\n"
+        'command = "node"\n'
+        'args = ["repl.js"]\n'
+        "\n"
+        "[mcp_servers.node_repl.env]\n"
+        'NODE_ENV = "dev"\n'
+        "\n"
+        "[desktop]\n"
+        'theme = "dark"\n'
+        "\n"
+        "[desktop.window]\n"
+        "width = 800\n"
+        "\n"
+        "[desktop.window.pos]\n"
+        "x = 1\n"
+    )
+    head = 'model = "gpt-5"\nnotify = ["notify-send", "done"]\n\n'
+    node_repl = (
+        '# Node REPL\n[mcp_servers.node_repl]\ncommand = "node"\n'
+        'args = ["repl.js"]\n\n[mcp_servers.node_repl.env]\nNODE_ENV = "dev"\n'
+    )
+    desktop = (
+        '[desktop]\ntheme = "dark"\n\n[desktop.window]\nwidth = 800\n\n'
+        "[desktop.window.pos]\nx = 1\n"
+    )
+    deleted(
+        "a table, its attached comment and its subtable",
+        codex,
+        "mcp_servers.node_repl",
+        head + desktop,
+    )
+    deleted("a table with subtables", codex, "desktop", head + node_repl)
+    deleted(
+        "an implicit parent",
+        codex,
+        "mcp_servers",
+        head + desktop,
+    )
+    deleted(
+        "a subtable and what it holds",
+        codex,
+        "desktop.window",
+        head + node_repl + '\n[desktop]\ntheme = "dark"\n',
+    )
+    deleted(
+        "the last subtable",
+        codex,
+        "desktop.window.pos",
+        codex.replace("\n[desktop.window.pos]\nx = 1\n", ""),
+    )
+    deleted(
+        "a plain key still goes alone",
+        codex,
+        "notify",
+        codex.replace('notify = ["notify-send", "done"]\n', ""),
+    )
+    deleted(
+        "a key in a table still goes alone",
+        codex,
+        "desktop.theme",
+        codex.replace('theme = "dark"\n', ""),
+    )
+
+    def twice(a):
+        a.delete_key("mcp_servers")
+        Applier(a.filepath).delete_key("desktop")
+
+    _exact(
+        "delete_key of both tables, one after the other",
+        run(codex, twice),
+        head.rstrip("\n") + "\n",
+    )
+
+    # Arrays of tables.
+    arr = (
+        'title = "t"\n'
+        "\n"
+        "[[items]]\n"
+        'name = "a"\n'
+        "\n"
+        "[items.sub]\n"
+        "z = 1\n"
+        "\n"
+        "[[items]]\n"
+        'name = "b"\n'
+        "\n"
+        "[other]\n"
+        "k = 1\n"
+        "\n"
+        "[[items]]\n"
+        'name = "c"\n'
+        "[items.sub]\n"
+        "z = 3\n"
+    )
+    t = 'title = "t"\n\n'
+    el_a = '[[items]]\nname = "a"\n\n[items.sub]\nz = 1\n\n'
+    el_b = '[[items]]\nname = "b"\n\n'
+    other = "[other]\nk = 1\n\n"
+    el_c = '[[items]]\nname = "c"\n[items.sub]\nz = 3\n'
+    deleted("every element and its subtables", arr, "items", t + "[other]\nk = 1\n")
+    deleted(
+        "the first element with its subtable", arr, "items.0", t + el_b + other + el_c
+    )
+    deleted(
+        "the middle element",
+        arr,
+        "items.1",
+        t + el_a + other + el_c,
+    )
+    deleted(
+        "the last element (index -1) and its subtable",
+        arr,
+        "items.-1",
+        t + el_a + el_b + "[other]\nk = 1\n",
+    )
+    deleted(
+        "the second to last element (index -2)",
+        arr,
+        "items.-2",
+        t + el_a + other + el_c,
+    )
+    deleted(
+        "a key in an element",
+        arr,
+        "items.1.name",
+        arr.replace('name = "b"\n', ""),
+    )
+    deleted(
+        "a subtable of an element",
+        arr,
+        "items.2.sub",
+        arr.replace("[items.sub]\nz = 3\n", "").replace('name = "c"\n', 'name = "c"\n'),
+    )
+    _exact(
+        "replace_value in an element",
+        run(arr, lambda a: a.replace_value("items.1.name", '"B"')),
+        arr.replace('name = "b"', 'name = "B"'),
+    )
+    _exact(
+        "replace_value by a negative index, in the subtable of that element",
+        run(arr, lambda a: a.replace_value("items.-1.sub.z", "9")),
+        arr.replace("z = 3", "z = 9"),
+    )
+    _exact(
+        "add_key to an element",
+        run(arr, lambda a: a.add_key("items.1", "extra", "2")),
+        arr.replace('name = "b"\n', 'name = "b"\nextra = 2\n'),
+    )
+    _exact(
+        "add_key to the last element by -1",
+        run(arr, lambda a: a.add_key("items.-1", "extra", "2")),
+        arr.replace('name = "c"\n', 'name = "c"\nextra = 2\n'),
+    )
+    _exact(
+        "read_symbol of an element's key",
+        read(arr, "items.1.name"),
+        '"b"',
+    )
+    _exact("read_symbol of an element", read(arr, "items.1"), '[[items]]\nname = "b"')
+    _exact(
+        "read_symbol of an element with its subtable",
+        read(arr, "items.0"),
+        '[[items]]\nname = "a"\n\n[items.sub]\nz = 1',
+    )
+    _exact(
+        "read_symbol of the whole array of tables",
+        read(arr, "items"),
+        '[[items]]\nname = "a"\n\n[items.sub]\nz = 1\n\n[[items]]\nname = "b"\n\n'
+        '[[items]]\nname = "c"\n[items.sub]\nz = 3',
+    )
+    for label, action in [
+        ("delete_key", lambda a: a.delete_key("items.3")),
+        ("delete_key -4", lambda a: a.delete_key("items.-4")),
+        ("replace_value", lambda a: a.replace_value("items.5.name", "1")),
+        ("add_key", lambda a: a.add_key("items.7", "k", "1")),
+        ("read_symbol", lambda a: a.read_symbol("items.3")),
+    ]:
+        _refused(
+            f"{label} past the elements",
+            run(arr, action),
+            "'items' has 3 tables; index",
+        )
+    _refused(
+        "one element is singular",
+        run("[[x]]\na = 1\n", lambda a: a.delete_key("x.1")),
+        "'x' has 1 table; index 1 is out of range",
+    )
+    _refused(
+        "a name after an array of tables asks for an index",
+        run(arr, lambda a: a.delete_key("items.name")),
+        "'items' has 3 tables: use an index such as 'items.0'",
+    )
+    _refused(
+        "a missing table is not found",
+        run(arr, lambda a: a.delete_key("nope")),
+        "Key 'nope' not found at the top level of ",
+    )
+    _refused(
+        "an array of tables is no parent for add_key",
+        run(arr, lambda a: a.add_key("items", "k", "1")),
+        "array of tables",
+    )
+    # Arrays of tables inside elements.
+    nested = (
+        "[[a]]\nn = 1\n\n[[a.b]]\nm = 1\n\n[[a.b]]\nm = 2\n\n"
+        "[[a]]\nn = 2\n\n[[a.b]]\nm = 3\n"
+    )
+    deleted(
+        "an inner element of the first outer element",
+        nested,
+        "a.0.b.1",
+        "[[a]]\nn = 1\n\n[[a.b]]\nm = 1\n\n[[a]]\nn = 2\n\n[[a.b]]\nm = 3\n",
+    )
+    deleted(
+        "the inner elements of the last outer element",
+        nested,
+        "a.-1.b",
+        "[[a]]\nn = 1\n\n[[a.b]]\nm = 1\n\n[[a.b]]\nm = 2\n\n[[a]]\nn = 2\n",
+    )
+    deleted(
+        "an outer element with its inner ones",
+        nested,
+        "a.0",
+        "[[a]]\nn = 2\n\n[[a.b]]\nm = 3\n",
+    )
+    _exact(
+        "replace_value in an inner element",
+        run(nested, lambda a: a.replace_value("a.1.b.0.m", "7")),
+        nested.replace("m = 3", "m = 7"),
+    )
+
+    # Comments.
+    cm = (
+        "# top\n"
+        "x = 1\n"
+        "\n"
+        "# about a\n"
+        "# more about a\n"
+        "[a]\n"
+        "k = 1\n"
+        "\n"
+        "# about b\n"
+        "\n"
+        "# next c comment\n"
+        "[b]\n"
+        "m = 2\n"
+        "\n"
+        "[c]\n"
+        "n = 3\n"
+    )
+    deleted(
+        "comment lines right above go, one set apart stays",
+        cm,
+        "a",
+        "# top\nx = 1\n\n# about b\n\n# next c comment\n[b]\nm = 2\n\n[c]\nn = 3\n",
+    )
+    deleted(
+        "the comment above its table goes, the one after a blank line stays",
+        cm,
+        "b",
+        "# top\nx = 1\n\n# about a\n# more about a\n[a]\nk = 1\n\n# about b\n\n"
+        "[c]\nn = 3\n",
+    )
+    deleted(
+        "the next table's leading comment stays",
+        "[a]\nk = 1\n# belongs to b\n[b]\nm = 2\n",
+        "a",
+        "# belongs to b\n[b]\nm = 2\n",
+    )
+    deleted(
+        "comments inside the table and after its header go",
+        "[a] # hi\n# inside\nk = 1 # trailing\n# also inside\nj = 2\n\n[b]\nm = 2\n",
+        "a",
+        "[b]\nm = 2\n",
+    )
+    deleted(
+        "a comment at the end of the file goes with its table",
+        "[a]\nk = 1\n\n# about b\n[b]\nm = 2\n",
+        "b",
+        "[a]\nk = 1\n",
+    )
+    deleted(
+        "the comment that starts the file goes with the first table",
+        "# the a table\n[a]\nk = 1\n\n[b]\nm = 2\n",
+        "a",
+        "[b]\nm = 2\n",
+    )
+    _exact(
+        "read_symbol stops before the next table's comment",
+        read("[a]\nk = 1\n# belongs to b\n[b]\nm = 2\n", "a"),
+        "[a]\nk = 1",
+    )
+
+    # Comment lines under the last key (a commented-out key) belong to the
+    # table; those directly above the next header belong to that header.
+    deleted(
+        "a commented-out key under the last key goes, a blank line follows",
+        "[a]\nx = 1\n# y = 2\n\n[b]\ny = 1\n",
+        "a",
+        "[b]\ny = 1\n",
+    )
+    deleted(
+        "a comment at the end of the file goes",
+        "[a]\nx = 1\n[b]\ny = 1\n# eof comment\n",
+        "b",
+        "[a]\nx = 1\n",
+    )
+    deleted(
+        "a commented-out key in an array element goes",
+        "[[i]]\nq = 1\n# k = 1\n\n[[i]]\nq = 2\n",
+        "i.0",
+        "[[i]]\nq = 2\n",
+    )
+    deleted(
+        "the commented-out key goes, the next header's comment stays",
+        "[a]\nx = 1\n# y = 2\n\n# about b\n[b]\ny = 1\n",
+        "a",
+        "# about b\n[b]\ny = 1\n",
+    )
+    deleted(
+        "a comment after a blank line stays",
+        "[a]\nx = 1\n\n# floating\n\n[b]\ny = 1\n",
+        "a",
+        "# floating\n\n[b]\ny = 1\n",
+    )
+    deleted(
+        "a commented-out key in the last subtable goes",
+        "[a]\nx = 1\n\n[a.s]\ny = 1\n# z = 2\n\n[b]\nw = 1\n",
+        "a",
+        "[b]\nw = 1\n",
+    )
+    _exact(
+        "read_symbol includes the commented-out key",
+        read("[a]\nx = 1\n# y = 2\n\n[b]\ny = 1\n", "a"),
+        "[a]\nx = 1\n# y = 2",
+    )
+    # A line of a multi-line string that starts with '#' is no comment.
+    deleted(
+        "a string line starting with # above the header stays",
+        '[a]\nk = """\ntext\n# not a comment"""\n[b]\ny = 1\n',
+        "b",
+        '[a]\nk = """\ntext\n# not a comment"""\n',
+    )
+    _exact(
+        "add_key of a scalar below a string line starting with #",
+        _edit_result(
+            "t_tt.toml",
+            '[p]\nk = """\ntext\n# not"""\n[t.a]\nz = 1\n',
+            lambda a: a.add_key("t", "n", "1"),
+        ),
+        '[p]\nk = """\ntext\n# not"""\n\n[t]\nn = 1\n\n[t.a]\nz = 1\n',
+    )
+    # Tables that are apart cut in one pass, the blank lines kept tidy.
+    deleted(
+        "tables apart in the middle",
+        "[a.x]\nk = 1\n\n[b]\nm = 2\n\n[a.y]\nj = 3\n\n[c]\nn = 4\n",
+        "a",
+        "[b]\nm = 2\n\n[c]\nn = 4\n",
+    )
+    deleted(
+        "tables apart, the last at the end of the file",
+        "[b]\nm = 2\n\n[a.x]\nk = 1\n\n[c]\nn = 4\n\n[a.y]\nj = 3\n",
+        "a",
+        "[b]\nm = 2\n\n[c]\nn = 4\n",
+    )
+
+    # Blank lines.
+    abc = "[a]\nx = 1\n\n[b]\ny = 2\n\n[c]\nz = 3\n"
+    deleted("at the start", abc, "a", "[b]\ny = 2\n\n[c]\nz = 3\n")
+    deleted("in the middle", abc, "b", "[a]\nx = 1\n\n[c]\nz = 3\n")
+    deleted("at the end", abc, "c", "[a]\nx = 1\n\n[b]\ny = 2\n")
+    deleted(
+        "in the middle with no blank lines around",
+        "[a]\nx = 1\n[b]\ny = 2\n[c]\nz = 3\n",
+        "b",
+        "[a]\nx = 1\n[c]\nz = 3\n",
+    )
+    deleted(
+        "after a key at the top of the file, the blank line after it stays",
+        "top = 1\n[a]\nx = 1\n\n[b]\ny = 2\n",
+        "a",
+        "top = 1\n\n[b]\ny = 2\n",
+    )
+    deleted(
+        "with two blank lines around",
+        "[a]\nx = 1\n\n\n[b]\ny = 2\n\n\n[c]\nz = 3\n",
+        "b",
+        "[a]\nx = 1\n\n\n[c]\nz = 3\n",
+    )
+    deleted(
+        "at the end of a file with blank lines after it",
+        "[a]\nx = 1\n\n[b]\ny = 2\n\n\n",
+        "b",
+        "[a]\nx = 1\n",
+    )
+    deleted(
+        "the only table, after a key",
+        "top = 1\n\n[a]\nx = 1\n",
+        "a",
+        "top = 1\n",
+    )
+    # The file keeps its line break, as with the last symbol of any file.
+    deleted("the only table", "# c\n[a]\nx = 1\n", "a", "\n")
+    deleted("every table", "[[a]]\nx = 1\n\n[[a]]\nx = 2\n", "a", "\n")
+    _exact(
+        "the only table of a file with no final newline",
+        run("[a]\nx = 1", lambda a: a.delete_key("a")),
+        "",
+    )
+    for target, expected in [
+        ("a", "[b]\ny = 2\n\n[c]\nz = 3\n"),
+        ("b", "[a]\nx = 1\n\n[c]\nz = 3\n"),
+        ("c", "[a]\nx = 1\n\n[b]\ny = 2\n"),
+    ]:
+        deleted("CRLF file", abc, target, expected, newline="\r\n")
+    _exact(
+        "no final newline: the last table",
+        run("[a]\nx = 1\n\n[b]\ny = 2", lambda a: a.delete_key("b")),
+        "[a]\nx = 1",
+    )
+    _exact(
+        "no final newline: the first table",
+        run("[a]\nx = 1\n\n[b]\ny = 2", lambda a: a.delete_key("a")),
+        "[b]\ny = 2",
+    )
+    _exact(
+        "no final newline, CRLF: the middle table",
+        run(
+            "[a]\nx = 1\n\n[b]\ny = 2\n\n[c]\nz = 3",
+            lambda a: a.delete_key("b"),
+            "\r\n",
+        ),
+        "[a]\r\nx = 1\r\n\r\n[c]\r\nz = 3",
+    )
+    _exact(
+        "a table at the end of a file with no final newline, with its subtables",
+        run("[a]\nx = 1\n\n[b]\ny = 2\n[b.c]\nz = 3", lambda a: a.delete_key("b")),
+        "[a]\nx = 1",
+    )
+
+    # A table that is also defined by dotted keys is not cut in two.
+    _refused(
+        "dotted keys also define the table",
+        run("x.y = 1\n\n[x.z]\nw = 2\n", lambda a: a.delete_key("x")),
+        "dotted key",
+    )
+    deleted(
+        "a subtable of a table that dotted keys define",
+        "x.y = 1\n\n[x.z]\nw = 2\n",
+        "x.z",
+        "x.y = 1\n",
+    )
+    deleted(
+        "a dotted key is still a key",
+        "x.y = 1\nx.v = 2\n\n[x.z]\nw = 2\n",
+        "x.y",
+        "x.v = 2\n\n[x.z]\nw = 2\n",
+    )
+
+    # add_key to a table that exists through its subtables only.
+    uv = "[tool.uv]\nx = 1\n"
+    inline = '{ typeCheckingMode = "standard" }'
+    _exact(
+        "add_key of an inline table to an implicit parent",
+        run(uv, lambda a: a.add_key("tool", "basedpyright", inline)),
+        uv + '\n[tool.basedpyright]\ntypeCheckingMode = "standard"\n',
+    )
+    _exact(
+        "add_key of an inline table: nested values stay inline",
+        run(
+            uv, lambda a: a.add_key("tool", "x", "{ a = 1, b = { c = 2 }, d = [1, 2] }")
+        ),
+        uv + "\n[tool.x]\na = 1\nb = { c = 2 }\nd = [1, 2]\n",
+    )
+    _exact(
+        "add_key of an empty inline table",
+        run(uv, lambda a: a.add_key("tool", "x", "{}")),
+        uv + "\n[tool.x]\n",
+    )
+    _exact(
+        "add_key of an inline table goes after the last subtable",
+        run(
+            "[tool.uv]\nx = 1\n\n[tool.ruff]\nl = 1\n\n[other]\no = 1\n",
+            lambda a: a.add_key("tool", "pyright", "{ a = 1 }"),
+        ),
+        "[tool.uv]\nx = 1\n\n[tool.ruff]\nl = 1\n\n[tool.pyright]\na = 1\n\n"
+        "[other]\no = 1\n",
+    )
+    _exact(
+        "add_key of an inline table with no blank line after the last subtable",
+        run(
+            "[tool.uv]\nx = 1\n[other]\no = 1\n",
+            lambda a: a.add_key("tool", "pyright", "{ a = 1 }"),
+        ),
+        "[tool.uv]\nx = 1\n\n[tool.pyright]\na = 1\n\n[other]\no = 1\n",
+    )
+    _exact(
+        "add_key of an inline table in a file with no final newline",
+        run("[tool.uv]\nx = 1", lambda a: a.add_key("tool", "p", "{ a = 1 }")),
+        "[tool.uv]\nx = 1\n\n[tool.p]\na = 1",
+    )
+    _exact(
+        "add_key of an inline table in a CRLF file",
+        run(uv, lambda a: a.add_key("tool", "p", "{ a = 1 }"), "\r\n"),
+        "[tool.uv]\r\nx = 1\r\n\r\n[tool.p]\r\na = 1\r\n",
+    )
+    _exact(
+        "add_key of a scalar goes in a new [parent] before its first subtable",
+        run(uv, lambda a: a.add_key("tool", "name", '"x"')),
+        '[tool]\nname = "x"\n\n[tool.uv]\nx = 1\n',
+    )
+    _exact(
+        "add_key of a scalar after other content",
+        run(
+            "a = 1\n\n[tool.uv]\nx = 1\n",
+            lambda a: a.add_key("tool", "name", '"x"'),
+        ),
+        'a = 1\n\n[tool]\nname = "x"\n\n[tool.uv]\nx = 1\n',
+    )
+    _exact(
+        "add_key of a scalar above the subtable's comment",
+        run(
+            "[a]\nk = 1\n# uv settings\n[tool.uv]\nx = 1\n",
+            lambda a: a.add_key("tool", "name", '"x"'),
+        ),
+        '[a]\nk = 1\n\n[tool]\nname = "x"\n\n# uv settings\n[tool.uv]\nx = 1\n',
+    )
+    _exact(
+        "add_key of an array to an implicit parent",
+        run(uv, lambda a: a.add_key("tool", "tags", '["a", "b"]')),
+        '[tool]\ntags = ["a", "b"]\n\n[tool.uv]\nx = 1\n',
+    )
+    _exact(
+        "add_key to a deeper implicit parent",
+        run(
+            "[a.b.c]\nx = 1\n",
+            lambda a: a.add_key("a.b", "d", "{ e = 1 }"),
+        ),
+        "[a.b.c]\nx = 1\n\n[a.b.d]\ne = 1\n",
+    )
+    _exact(
+        "add_key to the implicit parent of the codex file",
+        run(
+            codex,
+            lambda a: a.add_key("mcp_servers", "other", '{ command = "o" }'),
+        ),
+        codex.replace(
+            "\n[desktop]\n",
+            '\n[mcp_servers.other]\ncommand = "o"\n\n[desktop]\n',
+        ),
+    )
+    _exact(
+        "add_key to an explicit parent is as before",
+        run(
+            "[tool]\na = 1\n\n[tool.uv]\nx = 1\n", lambda a: a.add_key("tool", "b", "2")
+        ),
+        "[tool]\na = 1\nb = 2\n\n[tool.uv]\nx = 1\n",
+    )
+    _refused(
+        "add_key of a key a subtable has",
+        run(uv, lambda a: a.add_key("tool", "uv", "{ y = 2 }")),
+        "already",
+    )
+    _refused(
+        "add_key of a scalar for a subtable's name",
+        run(uv, lambda a: a.add_key("tool", "uv", "1")),
+        "already",
+    )
+    _refused(
+        "add_key to a table that does not exist",
+        run(uv, lambda a: a.add_key("nope", "k", "1")),
+        "Key 'nope' not found at the top level of ",
+    )
+
+    # read_symbol on a table.
+    _exact(
+        "read_symbol of a table with subtables",
+        read(codex, "desktop"),
+        desktop.rstrip("\n"),
+    )
+    _exact(
+        "read_symbol of a subtable",
+        read(codex, "desktop.window.pos"),
+        "[desktop.window.pos]\nx = 1",
+    )
+    _exact(
+        "read_symbol of a table without its attached comment",
+        read(codex, "mcp_servers.node_repl"),
+        node_repl.replace("# Node REPL\n", "").rstrip("\n"),
+    )
+    _exact(
+        "read_symbol of an implicit parent",
+        read(codex, "mcp_servers"),
+        node_repl.replace("# Node REPL\n", "").rstrip("\n"),
+    )
+    _exact("read_symbol of a key is its value", read(codex, "desktop.theme"), '"dark"')
+    _exact(
+        "read_symbol of an array key is its value",
+        read(codex, "notify"),
+        '["notify-send", "done"]',
+    )
+    _refused(
+        "read_symbol of a missing table",
+        run(codex, lambda a: a.read_symbol("nope")),
+        "not found",
+    )
 
 
 def test_python_literals():
@@ -14956,7 +17149,7 @@ def test_config_path_lookup():
             "p.json",
             json_deeper,
             "a.b",
-            "REFUSED: Target 'a.b' not found",
+            "REFUSED: Key 'a' not found at the top level of ",
         ),
         ("yaml a.b deeper and at root", "p.yaml", yaml_both, "a.b", "3"),
         (
@@ -14964,7 +17157,7 @@ def test_config_path_lookup():
             "p.yaml",
             yaml_deeper,
             "a.b",
-            "REFUSED: Target 'a.b' not found",
+            "REFUSED: Key 'a' not found at the top level of ",
         ),
         (
             "toml x at root and in a [table]",
@@ -14978,7 +17171,7 @@ def test_config_path_lookup():
             "p.toml",
             "[t]\nx = 1\n",
             "x",
-            "REFUSED: Target 'x' not found",
+            "REFUSED: Key 'x' not found at the top level of ",
         ),
     ]:
         result = _read_result(name, content, lambda a: a.read_symbol(target))
@@ -15460,7 +17653,14 @@ def test_add_key_config_shapes():
             "k",
             "YAML document root is not a mapping",
         ),
-        ("yaml missing parent", "k.yaml", "a: 1\n", "b", "k", "YAML key 'b' not found"),
+        (
+            "yaml missing parent",
+            "k.yaml",
+            "a: 1\n",
+            "b",
+            "k",
+            "Key 'b' not found at the top level of ",
+        ),
         (
             "toml key in an inline table",
             "k.toml",
@@ -15499,7 +17699,7 @@ def test_add_key_config_shapes():
             "a = 1\n",
             "t",
             "k",
-            "TOML table '[t]' not found",
+            "Key 't' not found at the top level of ",
         ),
     ]:
         result = _edit_result(name, content, lambda a: a.add_key(parent, key, "2"))
@@ -17262,7 +19462,7 @@ def test_config_quoted_paths():
             "q.json",
             '{"a": [1, 2]}\n',
             lambda a: a.replace_value("a.0", "3"),
-            None,
+            '{"a": [3, 2]}\n',
         ),
         (
             "yaml plain key",
@@ -17339,7 +19539,7 @@ def test_config_quoted_paths():
             "q.yaml",
             "a:\n  - 1\n",
             lambda a: a.replace_value("a.0", "3"),
-            None,
+            "a:\n  - 3\n",
         ),
         (
             "toml basic-string key",
@@ -17458,7 +19658,7 @@ def test_config_quoted_paths():
             "q.toml",
             "a = [1, 2]\n",
             lambda a: a.replace_value("a.0", "3"),
-            None,
+            "a = [3, 2]\n",
         ),
     ]
     for label, name, content, action, expected in cases:
@@ -17915,7 +20115,7 @@ def test_yaml_keys_without_value():
     check(
         "yaml read_symbol on a missing key: still refused",
         _read_result("n.yaml", "a:\n", lambda a: a.read_symbol("b")),
-        "REFUSED: Target 'b' not found",
+        "REFUSED: Key 'b' not found at the top level of ",
     )
 
     # (label, content, target, op, comment, expected file text)
@@ -37137,15 +39337,18 @@ if __name__ == "__main__":
     test_final_import_groups()
     test_feedback_yaml_values()
     test_feedback_ts_import_types()
+    test_feedback_toml_tables()
     test_final_import_name_order()
     test_final_import_directives()
     test_final_parameter_order()
     test_final_cpp_method_sections()
     test_final_ruby_clause_layout()
     test_feedback_jsonc_and_indent()
+    test_feedback_index_paths()
     test_feedback_expression_bodies()
     test_feedback_reexports()
     test_feedback_js_arrays()
+    test_feedback_config_outline()
 
     # Reset all fixtures to clean state after tests
     for lang in FIXTURES:
