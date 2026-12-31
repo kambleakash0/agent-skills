@@ -4,10 +4,11 @@ import os
 from collections.abc import Callable
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
-from typing import Annotated
+from typing import Annotated, Any
 
 from mcp.server import MCPServer
-from mcp.types import CallToolResult, TextContent, ToolAnnotations
+from mcp.server.mcpserver import Context
+from mcp.types import CallToolResult, InputRequiredResult, TextContent, ToolAnnotations
 from pydantic import Field
 
 from ast_editor.applier import Applier, ApplierError
@@ -46,9 +47,161 @@ def _server_version() -> str:
         return "0.0.0"
 
 
-mcp = MCPServer(
-    "AST-Code-Editor", instructions=_INSTRUCTIONS, version=_server_version()
+def _error_result(text: str) -> CallToolResult:
+    """The MCP error result for a failure message (isError, with structured
+    content {"result": text}), as every tool's refusal is sent."""
+    return CallToolResult(
+        content=[TextContent(type="text", text=text)],
+        structured_content={"result": text},
+        is_error=True,
+    )
+
+
+# Wrong argument names agents commonly guess (they do not see a tool's schema
+# up front): canonical parameter -> names read as it. A name that is a real
+# parameter of the tool being called is never an alias.
+_ARGUMENT_ALIASES: dict[str, tuple[str, ...]] = {
+    "content": (
+        "new_source",
+        "new_body",
+        "new_value",
+        "value",
+        "code",
+        "new_content",
+    ),
+    "new_snippet": ("content", "code"),
+    "import_text": ("import_line", "line", "import"),
+    "file_path": ("path", "filepath", "file"),
+}
+
+# Tools whose result text is the answer itself: a note about a renamed
+# argument goes on a line of its own after it.
+_READ_TOOLS = frozenset(
+    {"read_symbol", "list_symbols", "read_imports", "find_references"}
 )
+
+
+class _BadArguments(Exception):
+    """The arguments of a call do not fit the tool; the message says how."""
+
+
+def _shown(names: list[str], limit: int = 5, width: int = 40) -> str:
+    """Argument names for a refusal message, kept short whatever a client
+    sent: at most `limit` names of `width` characters, unprintable
+    characters shown as "?"."""
+    shown = []
+    for name in names[:limit]:
+        text = "".join(c if c.isprintable() else "?" for c in name)
+        shown.append(text if len(text) <= width else text[:width] + "...")
+    if len(names) > limit:
+        shown.append(f"and {len(names) - limit} more")
+    return ", ".join(shown)
+
+
+def _fix_arguments(
+    tool: str, schema: dict[str, Any], arguments: dict[str, Any]
+) -> tuple[dict[str, Any], list[str]]:
+    """Map the arguments of a call onto the tool's parameters.
+
+    Drops client metadata (keys starting with "_"), reads the aliases of
+    _ARGUMENT_ALIASES and a file path given as target under their real
+    names, and raises _BadArguments for a name the tool does not take or a
+    required parameter that is missing. Returns the arguments and a note for
+    each name it changed.
+    """
+    props: dict[str, Any] = schema.get("properties", {})
+    required: list[str] = schema.get("required", [])
+    args = {k: v for k, v in arguments.items() if not k.startswith("_")}
+    notes: list[str] = []
+    for canonical, aliases in _ARGUMENT_ALIASES.items():
+        if canonical not in props or canonical in args:
+            continue
+        found = [a for a in aliases if a in args and a not in props]
+        if len(found) > 1:
+            names = " and ".join(f"'{a}'" for a in found)
+            raise _BadArguments(
+                f"{tool}: ambiguous, {names} both stand for '{canonical}'; "
+                f"pass only '{canonical}'"
+            )
+        if found:
+            args[canonical] = args.pop(found[0])
+            notes.append(f"read '{found[0]}' as '{canonical}'")
+    path_as_target = (
+        "file_path" in props
+        and "file_path" not in args
+        and isinstance(args.get("target"), str)
+        and os.path.isabs(args["target"])
+    )
+    if path_as_target and "target" not in props:
+        args["file_path"] = args.pop("target")
+        notes.append("read 'target' as 'file_path'")
+    elif path_as_target and tool == "read_symbol":
+        raise _BadArguments(
+            "read_symbol: target looks like a file path; file_path is "
+            "required, and target is the symbol to read"
+        )
+    unknown = [k for k in args if k not in props]
+    missing = [k for k in required if k not in args]
+    if unknown or missing:
+        names = sorted(props, key=lambda p: p not in required)
+        message = f"{tool} takes {', '.join(names) or 'no arguments'}"
+        if unknown:
+            message += f"; unknown: {_shown(unknown)}"
+        if missing:
+            message += f"; missing: {', '.join(missing)}"
+        raise _BadArguments(message)
+    return args, notes
+
+
+def _with_note(result: CallToolResult, read_tool: bool, note: str) -> CallToolResult:
+    """Add "(note)" to a result's text and structured content: after a space
+    on the first line of an edit's one-line text, else on a line of its own."""
+    if len(result.content) != 1 or not isinstance(result.content[0], TextContent):
+        return result
+    text = result.content[0].text
+    if result.structured_content != {"result": text}:
+        return result
+    sep = "\n" if read_tool or "\n" in text else " "
+    text = f"{text}{sep}({note})"
+    return result.model_copy(
+        update={
+            "content": [TextContent(type="text", text=text)],
+            "structured_content": {"result": text},
+        }
+    )
+
+
+class _Server(MCPServer[Any]):
+    """MCPServer that fixes the arguments of a tool call before the SDK
+    validates them, so a wrong argument name gets one short, useful message
+    or is read as the parameter it stands for."""
+
+    # Each tool's input schema by name, read once on the first call: the
+    # tools are all registered at import time and never change afterwards.
+    _schemas: dict[str, dict[str, Any]] | None = None
+
+    async def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        context: Context[Any, Any] | None = None,
+    ) -> CallToolResult | InputRequiredResult:
+        if self._schemas is None:
+            self._schemas = {t.name: t.input_schema for t in await self.list_tools()}
+        schema = self._schemas.get(name)
+        if schema is None:
+            return await super().call_tool(name, arguments, context)
+        try:
+            fixed, notes = _fix_arguments(name, schema, arguments)
+        except _BadArguments as e:
+            return _error_result(str(e))
+        result = await super().call_tool(name, fixed, context)
+        if notes and isinstance(result, CallToolResult) and not result.is_error:
+            result = _with_note(result, name in _READ_TOOLS, "; ".join(notes))
+        return result
+
+
+mcp = _Server("AST-Code-Editor", instructions=_INSTRUCTIONS, version=_server_version())
 
 # Tool annotation presets. Every tool works on one local file, so none is
 # open-world; additive tools only insert code (the file is rewritten, keeping
@@ -138,12 +291,7 @@ def _tool(
         def wrapper(*args, **kwargs):
             result = fn(*args, **kwargs)
             if isinstance(result, Refusal):
-                text = str(result)
-                return CallToolResult(
-                    content=[TextContent(type="text", text=text)],
-                    structured_content={"result": text},
-                    is_error=True,
-                )
+                return _error_result(str(result))
             return result
 
         mcp.tool(annotations=annotations)(wrapper)

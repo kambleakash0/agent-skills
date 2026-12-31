@@ -716,6 +716,497 @@ def test_feedback_tool_errors():
     )
 
 
+def test_feedback_argument_names():
+    print("\n═══ wrong argument names: aliases, refusals and notes ═══")
+
+    # Agents guess argument names (Claude Code defers the schemas), so the
+    # server reads a known wrong name as the parameter it stands for, adds a
+    # note to a successful result, and refuses any other unknown name or a
+    # missing required one before the tool runs. The tests go through a real
+    # in-memory MCP client.
+    import asyncio
+    import tempfile
+
+    from mcp import Client
+
+    from ast_editor import server
+
+    def same(label, got, expected):
+        check(label, "OK" if got == expected else f"{got!r} != {expected!r}", "OK")
+
+    async def call(tool_name, args):
+        async with Client(server.mcp) as client:
+            return await client.call_tool(tool_name, args)
+
+    def run(tool_name, **args):
+        return asyncio.run(call(tool_name, args))
+
+    source = (
+        "import os\n\n\nLIMIT = 1\n\n\ndef f(a):\n    y = 3\n    return 7\n\n\n"
+        "class C:\n    def m(self):\n        return 1\n"
+    )
+    work = tempfile.mkdtemp(prefix="ast-editor-argnames-")
+    counter = [0]
+    try:
+
+        def write(text, suffix=".py"):
+            counter[0] += 1
+            path = os.path.join(work, f"m{counter[0]}{suffix}")
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+            return path
+
+        def text_of(path):
+            with open(path, encoding="utf-8", newline="") as f:
+                return f.read()
+
+        def outcome(label, r, is_error, text):
+            same(f"{label}: is_error", r.is_error, is_error)
+            same(f"{label}: text", r.content[0].text, text)
+            same(f"{label}: one text block", len(r.content), 1)
+            same(f"{label}: structured content", r.structured_content, {"result": text})
+
+        def edit_with(
+            label, tool_name, args, expected_file, wrong, right, word="Updated"
+        ):
+            """Call with a wrong name; the file is then exactly expected_file."""
+            path = write(source)
+            r = run(tool_name, **{**args, "file_path": path})
+            outcome(label, r, False, f"{word} (read '{wrong}' as '{right}')")
+            same(f"{label}: file", text_of(path), expected_file)
+
+        # content: new_source, new_body, new_value, value, code, new_content
+        edit_with(
+            "replace_function(new_source=)",
+            "replace_function",
+            {"target": "f", "new_source": "def f(a):\n    return 0"},
+            source.replace("    y = 3\n    return 7\n", "    return 0\n"),
+            "new_source",
+            "content",
+        )
+        edit_with(
+            "replace_function_body(new_body=)",
+            "replace_function_body",
+            {"target": "f", "new_body": "return 9"},
+            source.replace("    y = 3\n    return 7\n", "    return 9\n"),
+            "new_body",
+            "content",
+        )
+        edit_with(
+            "replace_value(new_value=)",
+            "replace_value",
+            {"target": "LIMIT", "new_value": "2"},
+            source.replace("LIMIT = 1", "LIMIT = 2"),
+            "new_value",
+            "content",
+        )
+        edit_with(
+            "replace_value(value=)",
+            "replace_value",
+            {"target": "LIMIT", "value": "3"},
+            source.replace("LIMIT = 1", "LIMIT = 3"),
+            "value",
+            "content",
+        )
+        edit_with(
+            "add_top_level(code=)",
+            "add_top_level",
+            {"code": "TAIL = 1"},
+            source + "\n\nTAIL = 1\n",
+            "code",
+            "content",
+            "Added",
+        )
+        edit_with(
+            "add_method(new_content=)",
+            "add_method",
+            {"class_target": "C", "new_content": "def n(self):\n    return 2"},
+            source + "\n    def n(self):\n        return 2\n",
+            "new_content",
+            "content",
+            "Added",
+        )
+
+        # new_snippet: content, code
+        edit_with(
+            "insert_in_body(content=)",
+            "insert_in_body",
+            {"target": "f", "content": "z = 1", "at": "top"},
+            source.replace("    y = 3\n", "    z = 1\n    y = 3\n"),
+            "content",
+            "new_snippet",
+            "Added",
+        )
+        edit_with(
+            "insert_in_body(code=)",
+            "insert_in_body",
+            {"target": "f", "code": "z = 1", "before": "return 7"},
+            source.replace("    return 7\n", "    z = 1\n    return 7\n"),
+            "code",
+            "new_snippet",
+            "Added",
+        )
+        edit_with(
+            "replace_in_body(content=)",
+            "replace_in_body",
+            {"target": "f", "old_snippet": "y = 3", "content": "y = 4"},
+            source.replace("y = 3", "y = 4"),
+            "content",
+            "new_snippet",
+        )
+
+        # import_text: import_line, line, import
+        for wrong in ("import_line", "line", "import"):
+            edit_with(
+                f"add_import({wrong}=)",
+                "add_import",
+                {wrong: "import sys"},
+                source.replace("import os\n", "import os\nimport sys\n"),
+                wrong,
+                "import_text",
+                "Added",
+            )
+        edit_with(
+            "remove_import(line=)",
+            "remove_import",
+            {"line": "import os"},
+            source.replace("import os\n", "", 1),
+            "line",
+            "import_text",
+            "Removed",
+        )
+
+        # file_path: path, filepath, file (a tool that edits)
+        for wrong in ("path", "filepath", "file"):
+            p = write(source)
+            r = run("delete_symbol", **{wrong: p, "target": "f"})
+            outcome(
+                f"delete_symbol({wrong}=)",
+                r,
+                False,
+                f"Deleted (read '{wrong}' as 'file_path')",
+            )
+            same(
+                f"delete_symbol({wrong}=): file",
+                text_of(p),
+                source.replace("def f(a):\n    y = 3\n    return 7\n\n\n", ""),
+            )
+
+        # Read tools keep their text exactly; the note is a last line.
+        p = write(source)
+        listed = server.list_symbols(p)
+        for wrong in ("path", "filepath", "file"):
+            outcome(
+                f"list_symbols({wrong}=)",
+                run("list_symbols", **{wrong: p}),
+                False,
+                f"{listed}\n(read '{wrong}' as 'file_path')",
+            )
+        outcome(
+            "read_imports(filepath=)",
+            run("read_imports", filepath=p),
+            False,
+            f"{server.read_imports(p)}\n(read 'filepath' as 'file_path')",
+        )
+        outcome(
+            "read_symbol(file=)",
+            run("read_symbol", file=p, target="f"),
+            False,
+            f"{server.read_symbol(p, 'f')}\n(read 'file' as 'file_path')",
+        )
+        outcome(
+            "find_references(path=)",
+            run("find_references", path=p, target="f"),
+            False,
+            f"{server.find_references(p, 'f')}\n(read 'path' as 'file_path')",
+        )
+        same("the read tools left the file alone", text_of(p), source)
+
+        # Two renamed arguments in one call give one note naming both.
+        p = write(source)
+        outcome(
+            "two renamed arguments",
+            run(
+                "replace_function",
+                path=p,
+                target="f",
+                new_source="def f(a):\n    return 0",
+            ),
+            False,
+            "Updated (read 'new_source' as 'content'; read 'path' as 'file_path')",
+        )
+        same(
+            "two renamed arguments: file",
+            text_of(p),
+            source.replace("    y = 3\n    return 7\n", "    return 0\n"),
+        )
+
+        # A name that is a real parameter is never an alias.
+        cfg = write('{"a": 1}\n', ".json")
+        direct = write('{"a": 1}\n', ".json")
+        want = server.add_key(direct, "", "b", "2")
+        outcome(
+            "add_key(value=) is the real value",
+            run("add_key", file_path=cfg, parent_target="", key="b", value="2"),
+            False,
+            str(want),
+        )
+        same("add_key(value=): file", text_of(cfg), text_of(direct))
+        same("add_key(value=): the value went in", '"b": 2' in text_of(cfg), True)
+        arr = write('{"a": [1]}\n', ".json")
+        direct = write('{"a": [1]}\n', ".json")
+        want = server.append_to_array(direct, "a", "2")
+        outcome(
+            "append_to_array(value=) is the real value",
+            run("append_to_array", file_path=arr, target="a", value="2"),
+            False,
+            str(want),
+        )
+        same("append_to_array(value=): file", text_of(arr), text_of(direct))
+        p = write(source)
+        direct = write(source)
+        want = server.delete_in_body(direct, "f", "y = 3")
+        outcome(
+            "delete_in_body(snippet=) is the real name",
+            run("delete_in_body", file_path=p, target="f", snippet="y = 3"),
+            False,
+            str(want),
+        )
+        same(
+            "delete_in_body(snippet=): file",
+            text_of(p),
+            source.replace("    y = 3\n", ""),
+        )
+
+        # An unknown name that is no alias: refused, the file unchanged.
+        p = write(source)
+        takes = "insert_in_body takes file_path, target, new_snippet, after, before, at"
+        outcome(
+            "unknown optional argument",
+            run(
+                "insert_in_body",
+                file_path=p,
+                target="f",
+                new_snippet="z = 1",
+                positon="top",
+            ),
+            True,
+            f"{takes}; unknown: positon",
+        )
+        same("unknown optional argument: file unchanged", text_of(p), source)
+        outcome(
+            "unknown and aliased together",
+            run(
+                "insert_in_body",
+                file_path=p,
+                target="f",
+                content="z = 1",
+                positon="top",
+                at="top",
+            ),
+            True,
+            f"{takes}; unknown: positon",
+        )
+        same("unknown and aliased: file unchanged", text_of(p), source)
+        outcome(
+            "an alias whose canonical name is already given stays unknown",
+            run(
+                "replace_function",
+                file_path=p,
+                target="f",
+                content="def f(): pass",
+                code="x",
+            ),
+            True,
+            "replace_function takes file_path, target, content; unknown: code",
+        )
+        outcome(
+            "an alias is not read for a tool without that parameter",
+            run("append_to_array", file_path=p, target="a", content="1"),
+            True,
+            "append_to_array takes file_path, target, value; unknown: content; missing: value",
+        )
+        same("refusals leave the file unchanged", text_of(p), source)
+        # A refusal stays short whatever names a client sends: long names are cut,
+        # unprintable characters shown as "?", and only the first five are listed.
+        r = run(
+            "replace_function",
+            file_path=p,
+            target="f",
+            content="def f(): pass",
+            **{"k" * 5000: 1, "a\nb": 2, "名前": 3},
+        )
+        same("a long unknown name: is_error", r.is_error, True)
+        same(
+            "a long unknown name: text",
+            r.content[0].text,
+            "replace_function takes file_path, target, content; unknown: "
+            + "k" * 40
+            + "..., a?b, 名前",
+        )
+        many = {f"extra{i}": i for i in range(8)}
+        outcome(
+            "many unknown names",
+            run("delete_symbol", file_path=p, target="f", **many),
+            True,
+            "delete_symbol takes file_path, target, include_leading_comments; unknown: "
+            "extra0, extra1, extra2, extra3, extra4, and 3 more",
+        )
+        same("short refusals leave the file unchanged", text_of(p), source)
+
+        # A missing required argument.
+        outcome(
+            "missing required argument",
+            run("replace_function", file_path=p, target="f"),
+            True,
+            "replace_function takes file_path, target, content; missing: content",
+        )
+        outcome(
+            "several missing arguments",
+            run("replace_function"),
+            True,
+            "replace_function takes file_path, target, content; missing: file_path, target, content",
+        )
+
+        # Two aliases of one missing parameter are ambiguous.
+        outcome(
+            "ambiguous aliases",
+            run("replace_function", file_path=p, target="f", new_source="a", code="b"),
+            True,
+            "replace_function: ambiguous, 'new_source' and 'code' both stand for "
+            "'content'; pass only 'content'",
+        )
+        outcome(
+            "ambiguous aliases (insert_in_body)",
+            run(
+                "insert_in_body",
+                file_path=p,
+                target="f",
+                content="a",
+                code="b",
+                at="top",
+            ),
+            True,
+            "insert_in_body: ambiguous, 'content' and 'code' both stand for "
+            "'new_snippet'; pass only 'new_snippet'",
+        )
+        same("ambiguous aliases leave the file unchanged", text_of(p), source)
+
+        # A path given as target.
+        outcome(
+            "list_symbols(target=path)",
+            run("list_symbols", target=p),
+            False,
+            f"{listed}\n(read 'target' as 'file_path')",
+        )
+        outcome(
+            "read_imports(target=path)",
+            run("read_imports", target=p),
+            False,
+            f"{server.read_imports(p)}\n(read 'target' as 'file_path')",
+        )
+        outcome(
+            "list_symbols(target=path, file_path=path) is not read",
+            run("list_symbols", target=p, file_path=p),
+            True,
+            "list_symbols takes file_path; unknown: target",
+        )
+        outcome(
+            "list_symbols(target=name) is not a path",
+            run("list_symbols", target="f"),
+            True,
+            "list_symbols takes file_path; unknown: target; missing: file_path",
+        )
+        outcome(
+            "read_symbol(target=path)",
+            run("read_symbol", target=p),
+            True,
+            "read_symbol: target looks like a file path; file_path is required, "
+            "and target is the symbol to read",
+        )
+        outcome(
+            "read_symbol(target=name) without file_path",
+            run("read_symbol", target="f"),
+            True,
+            "read_symbol takes file_path, target, depth; missing: file_path",
+        )
+
+        # Keys starting with "_" are client metadata and are dropped.
+        outcome(
+            "metadata keys are dropped",
+            run("read_symbol", file_path=p, target="f", _meta={"a": 1}, _progress="x"),
+            False,
+            str(server.read_symbol(p, "f")),
+        )
+        p2 = write(source)
+        outcome(
+            "metadata keys are dropped from an edit",
+            run(
+                "delete_in_body", file_path=p2, target="f", snippet="y = 3", _client="x"
+            ),
+            False,
+            "Deleted",
+        )
+
+        # Wrong types still go to the SDK's validation; unknown tools as before.
+        r = run("replace_function", file_path=p, target="f", content=5)
+        same("a wrong type: is_error", r.is_error, True)
+        same("a wrong type: validation message", "content" in r.content[0].text, True)
+        same("a wrong type: file unchanged", text_of(p), source)
+        r = run("no_such_tool")
+        same("an unknown tool: is_error", r.is_error, True)
+        same("an unknown tool: text", r.content[0].text, "Unknown tool: no_such_tool")
+
+        # Correct calls give exactly what the functions return directly.
+        calls = [
+            ("list_symbols", {}),
+            ("read_imports", {}),
+            ("read_symbol", {"target": "f"}),
+            ("read_symbol", {"target": "C.m", "depth": "signature"}),
+            ("find_references", {"target": "f"}),
+            ("replace_function", {"target": "f", "content": "def f(a):\n    return 0"}),
+            ("replace_function", {"target": "f", "content": "def f(:\n"}),
+            ("replace_function", {"target": "nope", "content": "def nope(): pass"}),
+            ("replace_function_body", {"target": "f", "content": "return 9"}),
+            (
+                "replace_in_body",
+                {"target": "f", "old_snippet": "y = 3", "new_snippet": "y = 4"},
+            ),
+            ("delete_in_body", {"target": "f", "snippet": "y = 3"}),
+            ("insert_in_body", {"target": "f", "new_snippet": "z = 1", "at": "top"}),
+            ("insert_in_body", {"target": "f", "new_snippet": "z = 1"}),
+            (
+                "add_method",
+                {"class_target": "C", "content": "def n(self):\n    return 2"},
+            ),
+            ("add_import", {"import_text": "import sys"}),
+            ("remove_import", {"import_text": "import os"}),
+            ("add_top_level", {"content": "TAIL = 1", "position": "top"}),
+            ("replace_value", {"target": "LIMIT", "content": "2"}),
+            ("delete_symbol", {"target": "C", "include_leading_comments": False}),
+            ("add_parameter", {"target": "f", "parameter": "b=1", "position": "end"}),
+        ]
+        for n, (tool_name, args) in enumerate(calls):
+            label = f"{tool_name}({', '.join(args)}) as before [{n}]"
+            a = write(source)
+            b = write(source)
+            direct = getattr(server, tool_name)(a, **args)
+            r = run(tool_name, file_path=b, **args)
+            want = str(direct).replace(a, b)
+            outcome(label, r, isinstance(direct, server.Refusal), want)
+            same(f"{label}: file", text_of(b), text_of(a))
+        gone = os.path.join(work, "gone.py")
+        direct = server.read_imports(gone)
+        outcome(
+            "a missing file as before",
+            run("read_imports", file_path=gone),
+            True,
+            str(direct),
+        )
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def test_json():
     print("\n═══ JSON (.json) ═══")
 
@@ -32938,6 +33429,7 @@ if __name__ == "__main__":
     test_go_grouped_parameters()
     test_byte_order_mark()
     test_feedback_tool_errors()
+    test_feedback_argument_names()
     test_lone_surrogate()
     test_python_list_append()
     test_final_review_followups()

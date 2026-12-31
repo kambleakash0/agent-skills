@@ -51,6 +51,7 @@ Run `list_symbols` first: every name it prints is a target, and names are case-s
 ## Safety nets
 
 - **Errors.** A refused or failed call comes back as an MCP error (`isError`), and its message says why.
+- **Argument names.** Common wrong names (`new_source` or `code` for `content`, `path` for `file_path`, `import_line` for `import_text`) are read as the right parameter, and the result says so. An unknown or missing argument is refused, with the tool's parameters listed, before anything runs.
 - **Syntax check.** Before writing, the result is re-parsed. An edit that adds a syntax error is refused with its line and column, and the file is unchanged. Files that already had errors aren't guarded; JSON trailing commas don't count as errors. In YAML, an edit that would repeat a key in a mapping is refused too, and a TOML result must also pass Python's own TOML parser (3.11 and newer). Python is checked by the interpreter's own parser. Valid code in syntax the grammar doesn't know (very new features, macro-heavy C and C++) can be refused: make that edit with your normal tool.
 - **Line endings and BOM.** CRLF and LF files keep theirs (a mixed file keeps each untouched line's own), a missing final newline stays missing, and a UTF-8 BOM stays.
 - **Encoding.** Only UTF-8 files are edited. UTF-16, UTF-32, Latin-1 and files with NUL bytes are refused, unchanged.
