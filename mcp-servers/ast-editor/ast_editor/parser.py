@@ -1,20 +1,10 @@
+import importlib
 import json
 import os
 import re
 from collections.abc import Iterator, Sequence
 from typing import NamedTuple
 
-import tree_sitter_c
-import tree_sitter_cpp
-import tree_sitter_go
-import tree_sitter_java
-import tree_sitter_javascript
-import tree_sitter_json
-import tree_sitter_python
-import tree_sitter_ruby
-import tree_sitter_toml
-import tree_sitter_typescript
-import tree_sitter_yaml
 from tree_sitter import Language, Node, Parser
 
 C_EXTS = (".c", ".h")
@@ -785,38 +775,46 @@ def _count_label(count: int, noun: str) -> str:
     return f", {count} {noun}" if count == 1 else f", {count} {noun}s"
 
 
+def _language(package: str, function: str = "language") -> Language:
+    """The tree-sitter Language of a grammar package, imported on first use:
+    a server that never opens a Ruby file never loads tree_sitter_ruby."""
+    return Language(getattr(importlib.import_module(package), function)())
+
+
 class TreeSitterParser:
     def __init__(self, filepath: str):
         self.filepath = filepath
         _, self.ext = os.path.splitext(filepath)
 
+        # Each grammar package is imported when the first file of its
+        # language is opened (_language).
         if self.ext == ".py":
-            self.language = Language(tree_sitter_python.language())
+            self.language = _language("tree_sitter_python")
         elif self.ext in (".js", ".jsx", ".mjs", ".cjs"):
-            self.language = Language(tree_sitter_javascript.language())
+            self.language = _language("tree_sitter_javascript")
         elif self.ext == ".tsx":
             # The plain TypeScript grammar rejects JSX, which would make
             # the save-time syntax check refuse valid .tsx edits.
-            self.language = Language(tree_sitter_typescript.language_tsx())
+            self.language = _language("tree_sitter_typescript", "language_tsx")
         elif self.ext in TS_EXTS:
-            self.language = Language(tree_sitter_typescript.language_typescript())
+            self.language = _language("tree_sitter_typescript", "language_typescript")
         elif self.ext == ".json":
-            self.language = Language(tree_sitter_json.language())
+            self.language = _language("tree_sitter_json")
         elif self.ext in (".yml", ".yaml"):
-            self.language = Language(tree_sitter_yaml.language())
+            self.language = _language("tree_sitter_yaml")
         elif self.ext == ".toml":
-            self.language = Language(tree_sitter_toml.language())
+            self.language = _language("tree_sitter_toml")
         elif self.ext in C_EXTS:
             # Default .h files to C. Use .hpp/.hxx/.hh for C++ headers.
-            self.language = Language(tree_sitter_c.language())
+            self.language = _language("tree_sitter_c")
         elif self.ext in CPP_EXTS:
-            self.language = Language(tree_sitter_cpp.language())
+            self.language = _language("tree_sitter_cpp")
         elif self.ext in RUBY_EXTS:
-            self.language = Language(tree_sitter_ruby.language())
+            self.language = _language("tree_sitter_ruby")
         elif self.ext in GO_EXTS:
-            self.language = Language(tree_sitter_go.language())
+            self.language = _language("tree_sitter_go")
         elif self.ext == ".java":
-            self.language = Language(tree_sitter_java.language())
+            self.language = _language("tree_sitter_java")
         else:
             raise ValueError(f"Unsupported file extension: {self.ext}")
 
@@ -2751,7 +2749,7 @@ class TreeSitterParser:
         inline table (`{ a = 1, b = { c = 2 } }`: ['a = 1', 'b = { c = 2 }']),
         or None when it is anything else."""
         source = f"v = {value}\n".encode()
-        root = Parser(Language(tree_sitter_toml.language())).parse(source).root_node
+        root = Parser(_language("tree_sitter_toml")).parse(source).root_node
         if root.has_error or len(root.named_children) != 1:
             return None
         pair = root.named_children[0]

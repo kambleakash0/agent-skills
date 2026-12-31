@@ -3351,10 +3351,7 @@ class Applier:
         ext = self.parser.ext
         root = self.parser.tree.root_node
         ts_was_clean = not root.has_error and self._misplaced_document(root) is None
-        if ext == ".py" or (ext == ".json" and not ts_was_clean):
-            if self._stdlib_syntax_error(self.parser.source_bytes) is not None:
-                return
-        elif not ts_was_clean:
+        if ext not in (".py", ".json") and not ts_was_clean:
             return
 
         new_root = self.parser.parse(new_bytes).root_node
@@ -3366,12 +3363,19 @@ class Applier:
                 return
         elif bad is None:
             return
+        # The result has an error. A file that already had one is not
+        # guarded: for .py the standard library's parser says whether it
+        # had, for .json it does where tree-sitter found an error too. The
+        # file itself is parsed only now, as most results have no error,
+        # which on a big file saves a full parse of it per edit.
+        was_broken = ext in (".py", ".json") and (
+            self._stdlib_syntax_error(self.parser.source_bytes) is not None
+        )
+        if was_broken and (ext == ".py" or not ts_was_clean):
+            return
         # The standard library's error is no guide in a JSONC file (comments,
         # trailing commas): it is at the first of those, not at the error.
-        jsonc = (
-            ext == ".json"
-            and self._stdlib_syntax_error(self.parser.source_bytes) is not None
-        )
+        jsonc = ext == ".json" and was_broken
         if (
             bad is not None
             and ts_was_clean

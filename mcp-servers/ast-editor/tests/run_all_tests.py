@@ -1,5 +1,6 @@
 import os
 import shutil
+import subprocess
 import sys
 import time
 
@@ -9551,6 +9552,97 @@ def test_feedback_config_outline():
         outline("o.toml", "[t]\nx = 1\n[[t.b]]\ny = 1\n[[t.b]]\ny = 2\n"),
         "object t (line 1)\nkey t.x (line 2)\narray t.b (line 3, 2 tables)",
     )
+
+
+def test_memory_use():
+    print(
+        "\n═══ memory: grammars load on first use, the file parsed only when needed ═══"
+    )
+    import tempfile
+
+    import ast_editor.applier as applier_module
+
+    server_dir = os.path.abspath(os.path.join(TESTS_DIR, ".."))
+    with tempfile.TemporaryDirectory() as tmp:
+        py, tsx, broken = (os.path.join(tmp, n) for n in ("m.py", "c.tsx", "b.py"))
+        with open(py, "w") as f:
+            f.write("def f():\n    return 1\n")
+        with open(tsx, "w") as f:
+            f.write("export function C() {\n  return <div />;\n}\n")
+        with open(broken, "w") as f:
+            f.write("def f():\n    return 1\nx = (\n")
+
+        # A fresh interpreter: starting the server loads no grammar, and a
+        # file loads its own language's only.
+        probe = (
+            "import sys\n"
+            f"sys.path.insert(0, {server_dir!r})\n"
+            "import ast_editor.server\n"
+            "from ast_editor.applier import Applier\n"
+            "def loaded():\n"
+            "    print(sorted(m for m in sys.modules\n"
+            "                 if m.startswith('tree_sitter_') and '.' not in m))\n"
+            "loaded()\n"
+            "Applier(sys.argv[1]).list_symbols()\n"
+            "loaded()\n"
+            "Applier(sys.argv[2]).list_symbols()\n"
+            "loaded()\n"
+        )
+        run = subprocess.run(
+            [sys.executable, "-c", probe, py, tsx],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        _exact(
+            "grammars: none at startup, then each language's own",
+            run.stdout,
+            "[]\n['tree_sitter_python']\n['tree_sitter_python', 'tree_sitter_typescript']\n",
+        )
+
+        # The standard library parses the file itself only for a result with
+        # an error, to excuse a file that already had one.
+        parsed: list[bytes] = []
+        real = applier_module._python_syntax_error
+
+        def counting(source: bytes):
+            parsed.append(source)
+            return real(source)
+
+        def read(path: str) -> bytes:
+            with open(path, "rb") as f:
+                return f.read()
+
+        applier_module._python_syntax_error = counting
+        try:
+            old = read(py)
+            result = Applier(py).replace_in_body("f", "return 1", "return 2")
+            _exact(
+                "a clean .py edit does not parse the file itself",
+                f"{result} {old in parsed}",
+                "Update successful False",
+            )
+            parsed.clear()
+            old = read(py)
+            try:
+                Applier(py).replace_in_body("f", "return 2", "return (")
+                refused = "not refused"
+            except ApplierError as e:
+                refused = "refused" if "syntax error" in str(e) else str(e)
+            _exact(
+                "an edit with an error parses the file itself and is refused",
+                f"{refused} {old in parsed} {read(py) == old}",
+                "refused True True",
+            )
+            result = Applier(broken).replace_in_body("f", "return 1", "return (")
+            _exact(
+                "a file that already had an error still takes the edit",
+                result,
+                "Update successful",
+            )
+        finally:
+            applier_module._python_syntax_error = real
 
 
 def test_get_signature():
@@ -40543,6 +40635,7 @@ if __name__ == "__main__":
     test_feedback_entry_comments()
     test_feedback_js_arrays()
     test_feedback_config_outline()
+    test_memory_use()
 
     # Reset all fixtures to clean state after tests
     for lang in FIXTURES:
