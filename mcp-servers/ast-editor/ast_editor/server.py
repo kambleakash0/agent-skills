@@ -1,6 +1,9 @@
+import contextlib
 import functools
 import logging
 import os
+import threading
+import weakref
 from collections.abc import Callable
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
@@ -8,6 +11,7 @@ from typing import Annotated, Any
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, InputRequiredResult, TextContent, ToolAnnotations
 from pydantic import Field
 
@@ -73,12 +77,6 @@ _ARGUMENT_ALIASES: dict[str, tuple[str, ...]] = {
     "import_text": ("import_line", "line", "import"),
     "file_path": ("path", "filepath", "file"),
 }
-
-# Tools whose result text is the answer itself: a note about a renamed
-# argument goes on a line of its own after it.
-_READ_TOOLS = frozenset(
-    {"read_symbol", "list_symbols", "read_imports", "find_references"}
-)
 
 
 class _BadArguments(Exception):
@@ -153,20 +151,19 @@ def _fix_arguments(
     return args, notes
 
 
-def _with_note(result: CallToolResult, read_tool: bool, note: str) -> CallToolResult:
-    """Add "(note)" to a result's text and structured content: after a space
-    on the first line of an edit's one-line text, else on a line of its own."""
-    if len(result.content) != 1 or not isinstance(result.content[0], TextContent):
+def _with_note(result: CallToolResult, note: str) -> CallToolResult:
+    """Add "(note)" to a result as a content block of its own, after the
+    tool's text: that text stays exactly as the tool made it (read_symbol's
+    text goes back into replace_function as is), and so does the structured
+    content."""
+    if not result.content or not isinstance(result.content[0], TextContent):
         return result
-    text = result.content[0].text
-    if result.structured_content != {"result": text}:
-        return result
-    sep = "\n" if read_tool or "\n" in text else " "
-    text = f"{text}{sep}({note})"
     return result.model_copy(
         update={
-            "content": [TextContent(type="text", text=text)],
-            "structured_content": {"result": text},
+            "content": [
+                *result.content,
+                TextContent(type="text", text=f"({note})"),
+            ]
         }
     )
 
@@ -195,9 +192,22 @@ class _Server(MCPServer[Any]):
             fixed, notes = _fix_arguments(name, schema, arguments)
         except _BadArguments as e:
             return _error_result(str(e))
-        result = await super().call_tool(name, fixed, context)
+        try:
+            result = await super().call_tool(name, fixed, context)
+        except ToolError as e:
+            # The SDK's error for arguments that do not fit the tool's schema
+            # (e.g. a number for content) names only the real parameter: the
+            # note says which name the caller used.
+            if not notes:
+                raise
+            return _with_note(
+                CallToolResult(
+                    content=[TextContent(type="text", text=str(e))], is_error=True
+                ),
+                "; ".join(notes),
+            )
         if notes and isinstance(result, CallToolResult) and not result.is_error:
-            result = _with_note(result, name in _READ_TOOLS, "; ".join(notes))
+            result = _with_note(result, "; ".join(notes))
         return result
 
 
@@ -256,8 +266,8 @@ ArrayTarget = Annotated[
     str,
     Field(
         description="Key path from the top level to a JSON, YAML or TOML "
-        "array ('project.dependencies'), or a Python or JS/TS module-level "
-        "list's name ('X.list', 'default', 'module.exports')."
+        "array ('project.dependencies'), or a module-level list's name (JS/TS "
+        "also 'X.list', 'default', 'module.exports')."
     ),
 ]
 ImportModule = Annotated[
@@ -276,6 +286,39 @@ class Refusal(str):
     by _tool sends it to the client as an MCP error result (isError)."""
 
 
+# One lock per file (by its device and inode), held while a tool call runs on it.
+# Tools run in worker threads, and a file is read and rewritten in place, so
+# two calls on one file at once could lose an edit or read it half written;
+# calls on different files still run in parallel. A lock lives only while a
+# call holds or waits for it.
+_file_locks: weakref.WeakValueDictionary[Any, Any] = weakref.WeakValueDictionary()
+_file_locks_guard = threading.Lock()
+
+
+def _lock_for(file_path: object) -> contextlib.AbstractContextManager[Any]:
+    """The lock of the file a tool call names, or a no-op context when the
+    call names no usable path (it is refused by the tool itself). The key is
+    the file's device and inode, so a symlink, a hard link and a spelling in
+    another case on a case-insensitive disk all share one lock; a path that
+    does not exist is keyed by its resolved path."""
+    if not isinstance(file_path, str) or not file_path or "\0" in file_path:
+        return contextlib.nullcontext()
+    key: object
+    try:
+        info = os.stat(file_path)
+        key = (info.st_dev, info.st_ino)
+    except (OSError, ValueError):
+        try:
+            key = os.path.realpath(file_path)
+        except (OSError, ValueError):
+            return contextlib.nullcontext()
+    with _file_locks_guard:
+        lock = _file_locks.get(key)
+        if lock is None:
+            lock = _file_locks[key] = threading.Lock()
+        return lock
+
+
 def _tool(
     annotations: ToolAnnotations,
 ) -> Callable[[Callable[..., str]], Callable[..., str]]:
@@ -289,7 +332,9 @@ def _tool(
     def register(fn: Callable[..., str]) -> Callable[..., str]:
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):
-            result = fn(*args, **kwargs)
+            path = kwargs.get("file_path", args[0] if args else None)
+            with _lock_for(path):
+                result = fn(*args, **kwargs)
             if isinstance(result, Refusal):
                 return _error_result(str(result))
             return result
@@ -668,8 +713,8 @@ def replace_value(
             description="Key path from the top level in a config file "
             "('project.version'; quote a key with dots, "
             "'\"editor.fontSize\"'; keys in YAML flow mappings and TOML "
-            "inline tables count, 'a.x'), a path into a Python or JS/TS "
-            "module-level dict or object ('CONFIG.\"timeout\"', "
+            "inline tables count, 'a.x'), a path into a module-level "
+            "dict or object ('CONFIG.\"timeout\"'; JS/TS also "
             "'CONFIG.server.port'), or a variable, constant, field or macro "
             "name ('MAX', 'A.x')."
         ),
@@ -799,8 +844,8 @@ def add_key(
             description="Parent container: its key path from the top level "
             "in a config file ('' for the root; quote a key with dots, "
             "'a.\"b.c\"'), or a Python or JS/TS module-level variable's "
-            "name, dotted into nested literals ('CONFIG.server'); JS/TS "
-            "also 'default', 'module.exports'."
+            "name, dotted into nested literals ('CONFIG.server', Python "
+            "'CONFIG.\"server\"'); JS/TS also 'default', 'module.exports'."
         ),
     ],
     key: Annotated[
@@ -856,8 +901,8 @@ def delete_key(
         Field(
             description="Key path from the top level in a config file "
             "('dependencies.tree-sitter'; quote a key with dots, "
-            "'\"editor.fontSize\"'), or a path into a Python or JS/TS "
-            "module-level dict or object ('CONFIG.\"timeout\"', "
+            "'\"editor.fontSize\"'), or a path into a module-level "
+            "dict or object ('CONFIG.\"timeout\"'; JS/TS also "
             "'CONFIG.server.port')."
         ),
     ],
@@ -897,11 +942,11 @@ def append_to_array(
     file_path: FilePath, target: ArrayTarget, value: LiteralValue
 ) -> str:
     """
-    Append a value to a JSON, YAML or TOML array or a Python or JS/TS
-    module-level list. The value follows the array's layout: an inline
-    array stays inline (`[1, 2]` becomes `[1, 2, 3]`), one element per
-    line gets a new line, and a trailing comma is kept. Comments are not
-    elements: the comma goes before them.
+    Append a value to a JSON, YAML or TOML array or a module-level
+    list. The value follows the array's layout: an inline array stays
+    inline (`[1, 2]` becomes `[1, 2, 3]`), one element per line gets a new
+    line, and a trailing comma is kept.
+    Comments are not elements: the comma goes before them.
 
     Use this when: adding a list item.
     Don't use this when: adding a key-value pair (add_key).
@@ -939,10 +984,10 @@ def remove_from_array(
 ) -> str:
     """
     Remove the first element matching value_match from a JSON, YAML or
-    TOML array or a Python or JS/TS module-level list. An element on a
-    line of its own goes with that line and its comment; other comments
-    stay. The trailing-comma style is kept, and removing the only element
-    leaves `[]`.
+    TOML array or a module-level list. An element on a line of its own
+    goes with that line and its comment; other comments stay. The
+    trailing-comma style is kept, and removing the only element leaves
+    `[]`.
 
     Use this when: removing one list item.
     Don't use this when: removing a whole key (delete_key).
@@ -1075,7 +1120,7 @@ def list_symbols(file_path: FilePath) -> str:
     initializes takes the body tools if the call has one function
     argument. A name with a prototype or forward declaration is listed
     once, at its definition. A config file lists key paths (object,
-    array, key). Read-only.
+    array, key; YAML: the first document). Read-only.
 
     Use this when: before editing a file, to get exact target names.
     Don't use this when: you already know the target (read_symbol reads

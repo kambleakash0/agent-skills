@@ -1224,10 +1224,16 @@ def test_feedback_argument_names():
             with open(path, encoding="utf-8", newline="") as f:
                 return f.read()
 
-        def outcome(label, r, is_error, text):
+        def outcome(label, r, is_error, text, note=None):
             same(f"{label}: is_error", r.is_error, is_error)
             same(f"{label}: text", r.content[0].text, text)
-            same(f"{label}: one text block", len(r.content), 1)
+            # A note about a renamed argument is a block of its own after
+            # the tool's text, which stays as the tool made it.
+            same(
+                f"{label}: blocks",
+                [c.text for c in r.content],
+                [text] if note is None else [text, f"({note})"],
+            )
             same(f"{label}: structured content", r.structured_content, {"result": text})
 
         def edit_with(
@@ -1236,7 +1242,7 @@ def test_feedback_argument_names():
             """Call with a wrong name; the file is then exactly expected_file."""
             path = write(source)
             r = run(tool_name, **{**args, "file_path": path})
-            outcome(label, r, False, f"{word} (read '{wrong}' as '{right}')")
+            outcome(label, r, False, word, f"read '{wrong}' as '{right}'")
             same(f"{label}: file", text_of(path), expected_file)
 
         # content: new_source, new_body, new_value, value, code, new_content
@@ -1348,7 +1354,8 @@ def test_feedback_argument_names():
                 f"delete_symbol({wrong}=)",
                 r,
                 False,
-                f"Deleted (read '{wrong}' as 'file_path')",
+                "Deleted",
+                f"read '{wrong}' as 'file_path'",
             )
             same(
                 f"delete_symbol({wrong}=): file",
@@ -1356,7 +1363,7 @@ def test_feedback_argument_names():
                 source.replace("def f(a):\n    y = 3\n    return 7\n\n\n", ""),
             )
 
-        # Read tools keep their text exactly; the note is a last line.
+        # Read tools keep their text exactly; the note is a block of its own.
         p = write(source)
         listed = server.list_symbols(p)
         for wrong in ("path", "filepath", "file"):
@@ -1364,25 +1371,29 @@ def test_feedback_argument_names():
                 f"list_symbols({wrong}=)",
                 run("list_symbols", **{wrong: p}),
                 False,
-                f"{listed}\n(read '{wrong}' as 'file_path')",
+                str(listed),
+                f"read '{wrong}' as 'file_path'",
             )
         outcome(
             "read_imports(filepath=)",
             run("read_imports", filepath=p),
             False,
-            f"{server.read_imports(p)}\n(read 'filepath' as 'file_path')",
+            str(server.read_imports(p)),
+            "read 'filepath' as 'file_path'",
         )
         outcome(
             "read_symbol(file=)",
             run("read_symbol", file=p, target="f"),
             False,
-            f"{server.read_symbol(p, 'f')}\n(read 'file' as 'file_path')",
+            str(server.read_symbol(p, "f")),
+            "read 'file' as 'file_path'",
         )
         outcome(
             "find_references(path=)",
             run("find_references", path=p, target="f"),
             False,
-            f"{server.find_references(p, 'f')}\n(read 'path' as 'file_path')",
+            str(server.find_references(p, "f")),
+            "read 'path' as 'file_path'",
         )
         same("the read tools left the file alone", text_of(p), source)
 
@@ -1397,7 +1408,8 @@ def test_feedback_argument_names():
                 new_source="def f(a):\n    return 0",
             ),
             False,
-            "Updated (read 'new_source' as 'content'; read 'path' as 'file_path')",
+            "Updated",
+            "read 'new_source' as 'content'; read 'path' as 'file_path'",
         )
         same(
             "two renamed arguments: file",
@@ -1561,13 +1573,15 @@ def test_feedback_argument_names():
             "list_symbols(target=path)",
             run("list_symbols", target=p),
             False,
-            f"{listed}\n(read 'target' as 'file_path')",
+            str(listed),
+            "read 'target' as 'file_path'",
         )
         outcome(
             "read_imports(target=path)",
             run("read_imports", target=p),
             False,
-            f"{server.read_imports(p)}\n(read 'target' as 'file_path')",
+            str(server.read_imports(p)),
+            "read 'target' as 'file_path'",
         )
         outcome(
             "list_symbols(target=path, file_path=path) is not read",
@@ -3398,16 +3412,17 @@ def test_feedback_partial_statement_hint():
     )
 
     # The error is reported where the parser finds it, which can be past the
-    # edit: the line shown is that one.
+    # edit: the position is that one, but only a line of the edit is shown
+    # (review r2), so no "would read" text for a line the edit left alone.
     far = refused(
         "b.ts",
         "function f() {\n  return 1;\n}\n",
         lambda a: a.replace_in_body("f", "return 1;", "if (x) {"),
     )
     check(
-        "replace_in_body (error at the last line: that line)",
+        "replace_in_body (error at the last line: that position, no line shown)",
         far,
-        "line 3, column 2 (missing '}'); line 3 would read `}`. ",
+        "line 3, column 2 (missing '}'). old_snippet may start",
     )
     # A line that would be blank, or is not there, is not shown, but the
     # advice still follows (a refusal at the end of the file has no line).
@@ -6908,7 +6923,7 @@ def test_feedback_nested_targets():
         ),
         "const ex = wrap(() => 8);\n",
     )
-    shape = "'ex' is an arrow function with an expression body (`(...) => expression`), not a block of statements"
+    shape = "'ex' is a call whose function argument is an arrow function with an expression body (`(...) => expression`), not a block of statements"
     for label, action in (
         ("insert_in_body", lambda a: a.insert_in_body("ex", "x", at="top")),
         ("replace_function_body", lambda a: a.replace_function_body("ex", "return 1;")),
@@ -6938,7 +6953,8 @@ def test_feedback_nested_targets():
             f"nested targets: {label} on a call with several functions",
             _edit_result("b.ts", several, action),
             "'builder' is a call with 3 function arguments (lines 2, 5 and 6): "
-            "target a named closure from list_symbols, or use replace_function",
+            "no closure is listed under it: rewrite the const with replace_function, "
+            "or edit it with your normal edit tool",
         )
     _refused(
         "nested targets: two functions name two lines",
@@ -9645,6 +9661,292 @@ def test_memory_use():
             applier_module._python_syntax_error = real
 
 
+def test_review_r1():
+    print("\n═══ review round 1: code targets ═══")
+
+    # T1: a bare name shared by consts that call something is no ambiguity.
+    two = (
+        "export function A() {\n  const atDate = items.filter((x) => x > 1);\n"
+        "  const state = useMemo(() => compute(), []);\n  return null;\n}\n\n"
+        "export function B() {\n  const atDate = items.filter((x) => x > 2);\n"
+        "  const state = useMemo(() => compute2(), []);\n  return null;\n}\n"
+    )
+    _exact(
+        "T1: a bare filter const reads as the first",
+        _read_result("t1.ts", two, lambda a: a.read_symbol("atDate")),
+        "const atDate = items.filter((x) => x > 1);",
+    )
+    _exact(
+        "T1: a bare useMemo const takes an edit",
+        _edit_result(
+            "t1.ts", two, lambda a: a.replace_in_body("state", "compute()", "other()")
+        ),
+        two.replace("compute()", "other()"),
+    )
+    _refused(
+        "T1: nested arrow functions of one name keep the refusal",
+        _edit_result(
+            "t1.ts",
+            "function A() {\n  const save = () => 1;\n}\n\n"
+            "function B() {\n  const save = () => 2;\n}\n",
+            lambda a: a.delete_symbol("save"),
+        ),
+        "'save' matches nested functions A.save (line 2) and B.save (line 6): "
+        "use the dotted name",
+    )
+
+    # T2: a call-initialized const is not called an arrow function.
+    _refused(
+        "T2: filter const with an expression body",
+        _edit_result(
+            "t2.ts",
+            "const missing = refs.filter((f) => !listed.has(f));\n",
+            lambda a: a.replace_function_body("missing", "return 1;"),
+        ),
+        "'missing' is a call whose function argument is an arrow function with an "
+        "expression body (`(...) => expression`), not a block of statements: edit "
+        "part of the expression with replace_in_body, or rewrite it with replace_function",
+    )
+    _refused(
+        "T2: a plain arrow keeps its message",
+        _edit_result(
+            "t2.ts",
+            "const plain = (f) => f + 1;\n",
+            lambda a: a.replace_function_body("plain", "return 1;"),
+        ),
+        "'plain' is an arrow function with an expression body",
+    )
+
+    # T3: an alias counts as present, by the name it binds or exports.
+    present = "Name already present -- no change made"
+    for label, name, src, module, new in (
+        (
+            "re-export alias",
+            "t3.ts",
+            "export { z as zed, q } from './z';\n",
+            "./z",
+            "zed",
+        ),
+        (
+            "re-export of default",
+            "t3.ts",
+            'export { default as Foo } from "./foo";\n',
+            "./foo",
+            "Foo",
+        ),
+        ("import alias", "t3.ts", 'import { a as aa, b } from "./m";\n', "./m", "aa"),
+        ("source name", "t3.ts", 'import { a as aa, b } from "./m";\n', "./m", "a"),
+        ("python alias", "t3.py", "from m import a as aa, b\n", "m", "aa"),
+    ):
+        path = _write_temp(name, src)
+        result = Applier(path).add_import_name(module, new)
+        after = _read_bytes(path).decode("utf-8")
+        os.remove(path)
+        _exact(f"T3: {label}: answer", result, present)
+        _exact(f"T3: {label}: file unchanged", after, src)
+    _exact(
+        "T3: a new name is still added",
+        _edit_result(
+            "t3.ts",
+            'import { a as aa, b } from "./m";\n',
+            lambda a: a.add_import_name("./m", "c"),
+        ),
+        'import { a as aa, b, c } from "./m";\n',
+    )
+
+    # T4: a dotted target names every level.
+    nested = (
+        "def process():\n    def helper():\n        def save():\n"
+        "            return 1\n        return save\n    return helper\n"
+    )
+    _refused(
+        "T4: python process.save skips helper",
+        _edit_result("t4.py", nested, lambda a: a.delete_symbol("process.save")),
+        "Target 'process.save' not found",
+    )
+    _exact(
+        "T4: python process.helper.save is found",
+        _read_result("t4.py", nested, lambda a: a.read_symbol("process.helper.save")),
+        "def save():\n            return 1",
+    )
+    layer = "function layer() {\n  function a() {\n    function b() {}\n  }\n}\n"
+    _refused(
+        "T4: js layer.b skips a",
+        _edit_result("t4.js", layer, lambda a: a.delete_symbol("layer.b")),
+        "Target 'layer.b' not found",
+    )
+    _exact(
+        "T4: js layer.a.b is found",
+        _read_result("t4.js", layer, lambda a: a.read_symbol("layer.a.b")),
+        "function b() {}",
+    )
+    form = (
+        "class Form:\n    def submit(self):\n        def inner():\n"
+        "            return 1\n        return inner\n"
+    )
+    _exact(
+        "T4: a class member path still finds the nested def",
+        _read_result("t4.py", form, lambda a: a.read_symbol("Form.inner")),
+        "def inner():\n            return 1",
+    )
+    _exact(
+        "T4: a class member path through the method is found",
+        _read_result("t4.py", form, lambda a: a.read_symbol("Form.submit.inner")),
+        "def inner():\n            return 1",
+    )
+
+    # T5: Go's bare name is the top-level function, not a method.
+    go = (
+        "package main\n\ntype Server struct{}\n\nfunc (s *Server) Start() {\n}\n\n"
+        'func Start() {\n\tprintln("top")\n}\n'
+    )
+    _exact(
+        "T5: go bare name reads the function",
+        _read_result("t5.go", go, lambda a: a.read_symbol("Start")),
+        'func Start() {\n\tprintln("top")\n}',
+    )
+    _exact(
+        "T5: go Server.Start reads the method",
+        _read_result("t5.go", go, lambda a: a.read_symbol("Server.Start")),
+        "func (s *Server) Start() {\n}",
+    )
+    _exact(
+        "T5: go bare name of a method alone is the method",
+        _read_result(
+            "t5.go",
+            "package main\n\ntype S struct{}\n\nfunc (s *S) Run() {\n}\n",
+            lambda a: a.read_symbol("Run"),
+        ),
+        "func (s *S) Run() {\n}",
+    )
+
+    # T6: closures of one name in two callbacks are ambiguous.
+    reg = (
+        "const reg = register(() => {\n  function helper() { return 1; }\n}, () => {\n"
+        "  function helper() { return 2; }\n});\n"
+    )
+    _refused(
+        "T6: reg.helper declared twice",
+        _edit_result("t6.ts", reg, lambda a: a.delete_symbol("reg.helper")),
+        "'reg.helper' is declared in several callbacks (lines 2 and 4)",
+    )
+    one = (
+        "const reg = register(() => {\n  function helper() { return 1; }\n}, () => {\n"
+        "  function other() { return 2; }\n});\n"
+    )
+    _exact(
+        "T6: reg.other of two callbacks is found",
+        _read_result("t6.ts", one, lambda a: a.read_symbol("reg.other")),
+        "function other() { return 2; }",
+    )
+    _refused(
+        "T6: anonymous callbacks list no closure to target",
+        _edit_result(
+            "t6.ts",
+            "const k = f(() => 1, (y) => { return y; });\n",
+            lambda a: a.replace_function_body("k", "return 1;"),
+        ),
+        "'k' is a call with 2 function arguments (lines 1 and 1): no closure is "
+        "listed under it: rewrite the const with replace_function, or edit it with "
+        "your normal edit tool",
+    )
+    _refused(
+        "T6: callbacks holding named closures keep the old advice",
+        _edit_result("t6.ts", one, lambda a: a.replace_in_body("reg", "return 1", "x")),
+        "'reg' is a call with 2 function arguments (lines 1 and 3): target a named "
+        "closure from list_symbols, or use replace_function",
+    )
+    # R1-1: a duplicate in a middle part of the path is refused too.
+    mid = (
+        "const reg3 = register(() => {\n  function helper() {\n"
+        "    function x() { return 1 }\n  }\n}, () => {\n  function helper() {\n"
+        "    function x() { return 2 }\n  }\n});\n"
+    )
+    _refused(
+        "R1-1: reg3.helper.x declared in two callbacks",
+        _edit_result("r11.ts", mid, lambda a: a.delete_symbol("reg3.helper.x")),
+        "'reg3.helper.x' is declared in several callbacks (lines 3 and 7)",
+    )
+    midone = mid.replace("function x() { return 2 }", "function y() { return 2 }")
+    _exact(
+        "R1-1: reg3.helper.x of one callback is found",
+        _read_result("r11.ts", midone, lambda a: a.read_symbol("reg3.helper.x")),
+        "function x() { return 1 }",
+    )
+
+    # R1-2: the advice to target a named closure needs one that is listed.
+    for label, body in (
+        ("an object method", "const o = { m() { return 1; } }; return o;"),
+        ("a function in an if block", "if (a) { function g() {} }"),
+    ):
+        _refused(
+            f"R1-2: {label} lists no closure",
+            _edit_result(
+                "r12.ts",
+                f"const k = f(() => {{ {body} }}, (y) => y);\n",
+                lambda a: a.replace_function_body("k", "return 1;"),
+            ),
+            "'k' is a call with 2 function arguments (lines 1 and 1): no closure is "
+            "listed under it: rewrite the const with replace_function, or edit it with "
+            "your normal edit tool",
+        )
+    _refused(
+        "R1-2: a function declaration in the callback keeps the advice",
+        _edit_result(
+            "r12.ts",
+            "const k = f(() => { function g() {} return g; }, (y) => y);\n",
+            lambda a: a.replace_function_body("k", "return 1;"),
+        ),
+        "target a named closure from list_symbols, or use replace_function",
+    )
+
+    # R1-3: a Go method on a generic receiver is a target.
+    gogen = (
+        "package main\n\ntype Server[T any] struct{}\n\n"
+        "func (s *Server[T]) Start() {\n}\n\nfunc Start() {\n}\n"
+    )
+    _exact(
+        "R1-3: Server.Start of a generic receiver",
+        _read_result("r13.go", gogen, lambda a: a.read_symbol("Server.Start")),
+        "func (s *Server[T]) Start() {\n}",
+    )
+    _exact(
+        "R1-3: bare Start is still the function",
+        _read_result("r13.go", gogen, lambda a: a.read_symbol("Start")),
+        "func Start() {\n}",
+    )
+    _exact(
+        "R1-3: a value generic receiver with two type parameters",
+        _read_result(
+            "r13.go",
+            "package main\n\ntype P[K comparable, V any] struct{}\n\n"
+            "func (p P[K, V]) Get() {\n}\n",
+            lambda a: a.read_symbol("P.Get"),
+        ),
+        "func (p P[K, V]) Get() {\n}",
+    )
+
+    # R1-4: a bare name whose matches sit in a local call const is no ambiguity.
+    hooks = (
+        "export function A() {\n  const cb = useCallback(() => { function inner() { return 1 } }, []);\n}\n"
+        "export function B() {\n  const cb = useCallback(() => { function inner() { return 2 } }, []);\n}\n"
+    )
+    _exact(
+        "R1-4: a bare name under local call consts is the first",
+        _read_result("r14.ts", hooks, lambda a: a.read_symbol("inner")),
+        "function inner() { return 1 }",
+    )
+    listed = (
+        "const reg = register(() => { function inner() { return 1 } });\n"
+        "const reg2 = register(() => { function inner() { return 2 } });\n"
+    )
+    _refused(
+        "R1-4: names that list_symbols lists keep the refusal",
+        _edit_result("r14.ts", listed, lambda a: a.delete_symbol("inner")),
+        "'inner' matches nested functions reg.inner (line 1) and reg2.inner (line 2)",
+    )
+
+
 def test_get_signature():
     print("\n═══ get_signature ═══")
 
@@ -9662,6 +9964,376 @@ def test_get_signature():
     app = Applier(path)
     sig = app.read_symbol("multiply", depth="signature")
     check("c get_signature: correct sig returned", sig, "int multiply(int a, int b)")
+
+
+def test_review_r2():
+    print(
+        "\n═══ review r2: NUL text, near-miss budget, line hints, file locks, notes ═══"
+    )
+    import asyncio
+    import difflib
+    import random
+    import tempfile
+    import time
+
+    from mcp import Client
+
+    from ast_editor import server
+
+    # F1: new text with a NUL is refused before anything is written, for
+    # every file type (the yaml and ruby grammars take a NUL for the end of
+    # the input and used to let it through, leaving an unreadable file).
+    nul_cases = [
+        (
+            "yaml add_top_level",
+            "n1.yaml",
+            "a: 1\nb: 2\n",
+            lambda a: a.add_top_level("\0"),
+        ),
+        (
+            "yaml add_key",
+            "n2.yaml",
+            "a: 1\nb: 2\n",
+            lambda a: a.add_key("", "c", "x\0y"),
+        ),
+        (
+            "yaml edit_leading_comment",
+            "n3.yaml",
+            "a: 1\nb: 2\n",
+            lambda a: a.edit_leading_comment("a", "add", "# x\0y"),
+        ),
+        (
+            "ruby add_top_level",
+            "n4.rb",
+            "def f\n  1\nend\n",
+            lambda a: a.add_top_level("X = 'a\0b'"),
+        ),
+        (
+            "python replace_in_body",
+            "n5.py",
+            "def f():\n    a = 1\n",
+            lambda a: a.replace_in_body("f", "a = 1", "a = 2\n    b = '\0'"),
+        ),
+        (
+            "json add_key",
+            "n6.json",
+            '{"a": 1}\n',
+            lambda a: a.add_key("", "c", '"x\0"'),
+        ),
+        (
+            "ts add_top_level",
+            "n7.ts",
+            "function f() {}\n",
+            lambda a: a.add_top_level("const s = 'a\0b';"),
+        ),
+        (
+            "toml add_key",
+            "n8.toml",
+            "a = 1\n",
+            lambda a: a.add_key("", "b", '"x\0"'),
+        ),
+    ]
+    for label, name, content, action in nul_cases:
+        _refused(
+            f"NUL text, {label}",
+            _edit_result(name, content, action),
+            "holds a NUL character (U+0000)",
+        )
+
+    # F7: "line N would read" only for a line the edit changed. Ruby reports
+    # the enclosing `def f` (line 1) for an edit on line 2.
+    result = _edit_result(
+        "h1.rb",
+        "def f\n  1\nend\n",
+        lambda a: a.replace_in_body("f", "1", "("),
+    )
+    _refused("ruby cut inside a statement", result, "syntax error at line 1")
+    check(
+        "ruby hint: no line outside the edit",
+        "would read" if "would read" in result else "no hint",
+        "no hint",
+    )
+    check(
+        "ruby hint: the advice stays",
+        result,
+        "old_snippet may start or end inside a statement",
+    )
+    result = _edit_result(
+        "h2.py",
+        "def f():\n    a = 1\n    b = 2\n",
+        lambda a: a.replace_in_body("f", "b = 2", "b = (2"),
+    )
+    check("python hint: a line of the edit is shown", result, "would read `b = (2`")
+
+    # F5: the "Closest line" hint has a budget. A huge body of long, similar
+    # lines is refused fast (without the hint); ordinary bodies and the
+    # hint's text are the same as difflib.get_close_matches gives.
+    rng = random.Random(7)
+    big = "def big():\n" + "".join(
+        f"    s{i} = '{''.join(rng.choices('abcd', k=190))}'\n" for i in range(20000)
+    )
+    path = _write_temp("budget.py", big)
+    before = time.time()
+    try:
+        Applier(path).replace_in_body(
+            "big", f"    zq = '{''.join(rng.choices('abcd', k=190))}'", "x = 1"
+        )
+        outcome = "accepted"
+    except ApplierError as e:
+        outcome = str(e)
+    elapsed = time.time() - before
+    os.remove(path)
+    check("huge body: refused", outcome, "Snippet not found in body of 'big'")
+    check(
+        "huge body: no closest line", "Closest line" in outcome and "yes" or "no", "no"
+    )
+    check("huge body: fast", "fast" if elapsed < 3 else f"{elapsed:.1f}s", "fast")
+
+    hint = Applier._closest_line_hint
+    plain = object.__new__(Applier)
+    words = ["total", "count", "index", "value", "result", "items", "name", "x"]
+    agree = 0
+    for n in range(300):
+        body = [
+            (
+                i + 1,
+                " ".join(rng.choice(words) for _ in range(rng.randint(1, 6)))
+                + rng.choice(["", "()", " = 1", "[0]"]),
+            )
+            for i in range(rng.randint(1, 60))
+        ]
+        first = " ".join(rng.choice(words) for _ in range(rng.randint(1, 6)))
+        by_start = {}
+        for number, line in body:
+            by_start.setdefault(line[:200], (number, line))
+        close = difflib.get_close_matches(first[:200], list(by_start), n=1, cutoff=0.6)
+        want = ""
+        if close:
+            number, line = by_start[close[0]]
+            want = f"Closest line: {number}: `{plain._shorten(line)}`"
+        agree += hint(plain, [(1, first)], body) == want
+    _exact("closest line hint equals difflib's on 300 small bodies", str(agree), "300")
+
+    # A big body of ordinary code (this server's own Applier class, 9000
+    # lines) still gets its hint, the same as difflib's (the budget is on
+    # time, and trips only on a body like the one above).
+    applier_path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "ast_editor", "applier.py"
+    )
+    with open(applier_path, encoding="utf-8") as f:
+        source_lines = f.read().split("\n")
+    body = [(i + 1, s.strip()) for i, s in enumerate(source_lines) if s.strip()]
+    agree = hinted = 0
+    for first in (
+        "if separatoryis not None and separator.start_point[0] == line:",
+        "def _closest_line_hint(self, snippet_lines, body_line):",
+        "return self._shorten(lines)",
+        "for number, line in body_lines",
+    ):
+        by_start = {}
+        for number, line in body:
+            by_start.setdefault(line[:200], (number, line))
+        close = difflib.get_close_matches(first, list(by_start), n=1, cutoff=0.6)
+        want = ""
+        if close:
+            number, line = by_start[close[0]]
+            want = f"Closest line: {number}: `{plain._shorten(line)}`"
+        got = hint(plain, [(1, first)], body)
+        agree += got == want
+        hinted += bool(got)
+    _exact(
+        "a 9000-line real body: hint equals difflib's",
+        f"{agree} of 4, {hinted} hinted",
+        "4 of 4, 4 hinted",
+    )
+
+    # F2 and F9 go through a real MCP client.
+    # F2 and F9 go through a real MCP client.
+    async def many(tool_name, argument_list):
+        async with Client(server.mcp) as client:
+            return await asyncio.gather(
+                *(client.call_tool(tool_name, a) for a in argument_list)
+            )
+
+    async def one(tool_name, arguments):
+        async with Client(server.mcp) as client:
+            return await client.call_tool(tool_name, arguments)
+
+    work = tempfile.mkdtemp(prefix="ast-editor-r2-")
+    try:
+        # 30 add_top_level calls at once on one file all land, and so do
+        # edits of three functions, on a cold and a warm server.
+        for run in range(3):
+            p = os.path.join(work, f"many{run}.py")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("X = 0\n")
+            results = asyncio.run(
+                many(
+                    "add_top_level",
+                    [{"file_path": p, "content": f"V{i} = {i}"} for i in range(30)],
+                )
+            )
+            _exact(
+                f"30 concurrent adds all report Added ({run})",
+                ",".join(sorted({r.content[0].text for r in results})),
+                "Added",
+            )
+            with open(p, encoding="utf-8") as f:
+                text = f.read()
+            _exact(
+                f"30 concurrent adds all landed ({run})",
+                str(sum(f"V{i} = {i}\n" in text for i in range(30))),
+                "30",
+            )
+        p = os.path.join(work, "three.py")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(
+                "def f():\n    a = 1\n\n\ndef g():\n    b = 1\n\n\ndef h():\n    c = 1\n"
+            )
+        results = asyncio.run(
+            many(
+                "replace_in_body",
+                [
+                    {
+                        "file_path": p,
+                        "target": t,
+                        "old_snippet": f"{v} = 1",
+                        "new_snippet": f"{v} = 2",
+                    }
+                    for t, v in (("f", "a"), ("g", "b"), ("h", "c"))
+                ],
+            )
+        )
+        _exact(
+            "three concurrent edits all report Updated",
+            ",".join(r.content[0].text for r in results),
+            "Updated,Updated,Updated",
+        )
+        with open(p, encoding="utf-8") as f:
+            _exact(
+                "three concurrent edits all landed",
+                f.read(),
+                "def f():\n    a = 2\n\n\ndef g():\n    b = 2\n\n\ndef h():\n    c = 2\n",
+            )
+        # A link to the file shares its lock (the resolved path).
+        link = os.path.join(work, "link.py")
+        os.symlink(p, link)
+        _exact(
+            "a symlink and its file share one lock",
+            str(server._lock_for(link) is server._lock_for(p)),
+            "True",
+        )
+        _exact(
+            "two files have two locks",
+            str(server._lock_for(p) is server._lock_for(p + "x")),
+            "False",
+        )
+        _exact(
+            "a lock is dropped when no call holds it",
+            str(len(server._file_locks)),
+            "0",
+        )
+
+        # Two names for one file share a lock too: a hard link, and (on a
+        # case-insensitive disk) another spelling of the path.
+        hard = os.path.join(work, "hard.py")
+        with open(hard, "w", encoding="utf-8") as f:
+            f.write("X = 0\n")
+        hard_link = os.path.join(work, "hard_link.py")
+        os.link(hard, hard_link)
+        _exact(
+            "a hard link and its file share one lock",
+            str(server._lock_for(hard) is server._lock_for(hard_link)),
+            "True",
+        )
+        names = [hard, hard_link]
+        if os.path.exists(os.path.join(work, "HARD.py")):
+            names.append(os.path.join(work, "HARD.py"))
+        asyncio.run(
+            many(
+                "add_top_level",
+                [
+                    {"file_path": names[i % len(names)], "content": f"V{i} = {i}"}
+                    for i in range(30)
+                ],
+            )
+        )
+        with open(hard, encoding="utf-8") as f:
+            text = f.read()
+        _exact(
+            "30 concurrent adds by two names of one file all landed",
+            str(sum(f"V{i} = {i}\n" in text for i in range(30))),
+            "30",
+        )
+
+        # F9 (second half): a type error on a renamed argument says which
+        # name the caller used, in a block of its own.
+        p = os.path.join(work, "typed.py")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("def f():\n    return 1\n")
+        for bad in (None, 5):
+            r = asyncio.run(
+                one(
+                    "replace_function",
+                    {"file_path": p, "target": "f", "new_source": bad},
+                )
+            )
+            _exact(
+                f"new_source={bad!r}: an error result",
+                str(r.is_error),
+                "True",
+            )
+            check(
+                f"new_source={bad!r}: the SDK's message stays first",
+                r.content[0].text,
+                "validation error",
+            )
+            _exact(
+                f"new_source={bad!r}: the note names the alias",
+                "|".join(c.text for c in r.content[1:]),
+                "(read 'new_source' as 'content')",
+            )
+        r = asyncio.run(
+            one("replace_function", {"file_path": p, "target": "f", "content": 5})
+        )
+        _exact(
+            "a type error on the real name has no note",
+            str(len(r.content)),
+            "1",
+        )
+
+        # F9: the note about a renamed argument is a block of its own, so
+        # read_symbol's text still goes into replace_function as it is.
+        p = os.path.join(work, "note.py")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("def f():\n    return 1\n")
+        r = asyncio.run(one("read_symbol", {"path": p, "target": "f"}))
+        _exact(
+            "read_symbol(path=): symbol text block unchanged",
+            r.content[0].text,
+            "def f():\n    return 1",
+        )
+        _exact(
+            "read_symbol(path=): the note is the next block",
+            "|".join(c.text for c in r.content[1:]),
+            "(read 'path' as 'file_path')",
+        )
+        _exact(
+            "read_symbol(path=): structured content has no note",
+            str(r.structured_content),
+            str({"result": "def f():\n    return 1"}),
+        )
+        r2 = asyncio.run(
+            one(
+                "replace_function",
+                {"file_path": p, "target": "f", "content": r.content[0].text},
+            )
+        )
+        _exact("the symbol text goes back in as is", r2.content[0].text, "Updated")
+    finally:
+        import shutil
+
+        shutil.rmtree(work, ignore_errors=True)
 
 
 # ──────────────────────────────────────────────
@@ -10569,6 +11241,250 @@ def test_feedback_leading_blank_lines():
     )
 
 
+def test_review_r3():
+    print("\n═══ review r3: config files ═══")
+
+    # C1: delete_key of a YAML key with a block value keeps the comment above
+    # what follows (the comment above the deleted key stays, as it did).
+    _exact(
+        "C1: mapping key, comment above the next key stays",
+        _edit_result(
+            "r3.yaml",
+            "a:\n  x:\n    y: 1\n  # about z\n  z: 2\n",
+            lambda a: a.delete_key("a.x"),
+        ),
+        "a:\n  # about z\n  z: 2\n",
+    )
+    _exact(
+        "C1: index path, comment between items stays",
+        _edit_result(
+            "r3.yaml",
+            "profiles:\n  - name: a\n    rules:\n      - x: 1\n"
+            "  # between items\n  - name: b\n",
+            lambda a: a.delete_key("profiles.0.rules"),
+        ),
+        "profiles:\n  - name: a\n  # between items\n  - name: b\n",
+    )
+    _exact(
+        "C1: the comment above the deleted key stays as before",
+        _edit_result(
+            "r3.yaml",
+            "a:\n  # about x\n  x:\n    y: 1\n  # about z\n  z: 2\n",
+            lambda a: a.delete_key("a.x"),
+        ),
+        "a:\n  # about x\n  # about z\n  z: 2\n",
+    )
+
+    # C6: a tag alone keeps the old anchor, an anchor alone keeps the old tag,
+    # an alias replaces both.
+    for label, src, new, expected in [
+        (
+            "tag only, mapping",
+            "m: &mm\n  a: 1\nm2:\n  <<: *mm\n",
+            "!!map {a: 2}",
+            "m: &mm !!map {a: 2}\nm2:\n  <<: *mm\n",
+        ),
+        (
+            "tag only, scalar",
+            "n: &n 1\nuse: *n\n",
+            "!!int 5",
+            "n: &n !!int 5\nuse: *n\n",
+        ),
+        ("anchor only", "n: !!int 5\n", "&x 6", "n: !!int &x 6\n"),
+        ("own anchor and tag", "n: &a !!int 5\n", "&b !!int 6", "n: &b !!int 6\n"),
+        ("alias", "n: &a !!int 5\n", "*z", "n: *z\n"),
+    ]:
+        _exact(
+            f"C6: {label}",
+            _edit_result(
+                "r3.yaml", src, lambda a, v=new, k=src[0]: a.replace_value(k, v)
+            ),
+            expected,
+        )
+
+    # C9: list_symbols says when a config file has a syntax error.
+    note = "(the file has a syntax error near line "
+    for label, name, src in [
+        ("yaml", "r3.yaml", "a: 1\n  bad: [\nb: 2\n"),
+        ("json", "r3.json", '{"a": 1 "c": 3}'),
+        ("toml", "r3.toml", "a = 1\na = 2\n"),
+    ]:
+        path = _write_temp(name, src)
+        out = Applier(path).list_symbols()
+        os.remove(path)
+        check(f"C9: {label} list notes the syntax error", out, note)
+    path = _write_temp("r3.toml", "[a]\nb = 1\n")
+    out = Applier(path).list_symbols()
+    os.remove(path)
+    _exact("C9: a valid file has no note", out, "object a (line 1)\nkey a.b (line 2)")
+    path = _write_temp("r3.py", "def f(:\n    pass\n\ndef g():\n    pass\n")
+    out = Applier(path).list_symbols()
+    os.remove(path)
+    check(
+        "C9: a code file has no note",
+        "PASS" if "syntax error near" not in out else out,
+        "PASS",
+    )
+
+    # C4/D6: a TOML table or [[array]] path says what it is.
+    toml = "[package]\nname = 'x'\n[[bin]]\nname = 'a'\n"
+    for target, kind in [
+        ("package", "a TOML table"),
+        ("bin", "a TOML array of tables"),
+        ("bin.0", "an element of a TOML array of tables"),
+    ]:
+        _refused(
+            f"C4: replace_value {target}",
+            _edit_result("r3.toml", toml, lambda a, t=target: a.replace_value(t, "{}")),
+            f"'{target}' is {kind}",
+        )
+        for depth in ("signature", "interface"):
+            _refused(
+                f"D6: read_symbol {target} depth={depth}",
+                _edit_result(
+                    "r3.toml",
+                    toml,
+                    lambda a, t=target, d=depth: a.read_symbol(t, depth=d),
+                ),
+                f"'{target}' is {kind}, which has no {depth}",
+            )
+    _refused(
+        "C4: a missing path is still not found",
+        _edit_result("r3.toml", toml, lambda a: a.replace_value("nope", "1")),
+        "not found",
+    )
+
+    # D5: the TOML validity refusal reads correctly and gives the inline-table
+    # hint only for an inline table.
+    result = _edit_result(
+        "r3.toml",
+        "[a]\nb=1\n",
+        lambda a: a.add_key("a", "c", "2\n[a]"),
+    )
+    _refused("D5: duplicate table", result, "although the file is valid.")
+    check(
+        "D5: no inline-table hint for a duplicate table",
+        "PASS" if "inline table" not in result else result,
+        "PASS",
+    )
+    # The grammar refuses a line break in an inline table first, so the hint is
+    # reached through the check itself.
+    result = _edit_result(
+        "r3.toml",
+        "t = { a = 1 }\n",
+        lambda a: a._check_toml_spec("t = { a = 1,\n b = 2 }\n"),
+    )
+    _refused("D5: inline table", result, "although the file is valid.")
+    check("D5: inline-table hint", result, "no line break inside an inline table")
+    # R3-1: an item whose old value has an anchor or tag takes multi-line
+    # content that has a property on its first line (one property replaces the
+    # old one of its kind).
+    for label, src, target, new, expected in [
+        (
+            "item anchor",
+            "l:\n  - &i1 a\n  - b\n",
+            "l.0",
+            "&q\n  a: 1",
+            "l:\n  - &q\n      a: 1\n  - b\n",
+        ),
+        (
+            "item tag",
+            "l:\n  - !custom a\n  - b\n",
+            "l.0",
+            "!!map\n  a: 1",
+            "l:\n  - !!map\n      a: 1\n  - b\n",
+        ),
+        (
+            "item tag, text",
+            "l:\n  - !custom a\n  - b\n",
+            "l.0",
+            "!!str\n  text",
+            "l:\n  - !!str\n      text\n  - b\n",
+        ),
+        (
+            "flow item",
+            "m: [&o x, 2]\n",
+            "m.0",
+            "&n\n  a: 1",
+            "m: [&n\n  a: 1, 2]\n",
+        ),
+        # R3-4 (b): the block hangs one unit under the item, not under the anchor.
+        (
+            "item keeps anchor, block",
+            "l:\n  - &i1 a\n  - b\n",
+            "l.0",
+            "!!map\n  a: 1",
+            "l:\n  - &i1 !!map\n      a: 1\n  - b\n",
+        ),
+    ]:
+        _exact(
+            f"R3-1: {label}",
+            _edit_result(
+                "r3.yaml",
+                src,
+                lambda a, t=target, v=new: a.replace_value(t, v),
+            ),
+            expected,
+        )
+
+    # R3-2: a valid YAML file past the parser's line limit is not called
+    # broken.
+    big = "".join(f"s{i}:\n  k: {i}\n  v: [1,2]\n" for i in range(11500))
+    path = _write_temp("r3.yaml", big)
+    out = Applier(path).list_symbols()
+    os.remove(path)
+    check("R3-2: large valid file says the parser stopped", out, "could not read past")
+    check(
+        "R3-2: and claims no syntax error",
+        "PASS" if "syntax error" not in out else out,
+        "PASS",
+    )
+
+    # R3-3: JSON with two values one after the other gets the note; a trailing
+    # comma and comments are JSONC, which the server takes.
+    for label, src, noted in [
+        ("two values", '{"a": 1}\n{"b": 2}', True),
+        ("trailing comma", '{"a": 1,}', False),
+        ("comment", '// c\n{"a": 1}\n', False),
+    ]:
+        path = _write_temp("r3.json", src)
+        out = Applier(path).list_symbols()
+        os.remove(path)
+        check(
+            f"R3-3: json {label}",
+            "PASS" if (note in out) == noted else out,
+            "PASS",
+        )
+
+    # R3-4 (a): a comment after the deleted block, deeper than its key, with no
+    # next key or item, goes with the key; one before a next key stays.
+    for label, src, target, expected in [
+        (
+            "orphan comment at the end",
+            "a:\n  x:\n    y: 1\n  # last comment\n",
+            "a",
+            "\n",
+        ),
+        (
+            "inner goes, outer stays",
+            "a:\n  x:\n    y: 1\n    # inner\n  # outer\n",
+            "a.x",
+            "a:\n  # outer\n",
+        ),
+        (
+            "comment before the next key stays",
+            "a:\n  x:\n    y: 1\n    # c\nb: 2\n",
+            "a.x",
+            "a:\n    # c\nb: 2\n",
+        ),
+    ]:
+        _exact(
+            f"R3-4: {label}",
+            _edit_result("r3.yaml", src, lambda a, t=target: a.delete_key(t)),
+            expected,
+        )
+
+
 def test_body_insertions():
     print("\n═══ prepend_to_body / append_to_body ═══")
 
@@ -10620,6 +11536,212 @@ def test_body_insertions():
 # ──────────────────────────────────────────────
 # Phase A: insert_before / insert_after / add_statement
 # ──────────────────────────────────────────────
+
+
+def test_review_r4():
+    print("\n═══ review r4: docs and tool text match behavior ═══")
+
+    import asyncio
+
+    from ast_editor.server import mcp
+
+    root = os.path.join(TESTS_DIR, "..")
+    with open(os.path.join(root, "REFERENCE.md"), encoding="utf-8") as f:
+        reference = f.read()
+    with open(os.path.join(root, "AST-EDITOR.md"), encoding="utf-8") as f:
+        ast_editor_md = f.read()
+    tools = {t.name: t for t in asyncio.run(mcp.list_tools())}
+
+    # D1: the list_symbols row says what is true of a TOML table.
+    check(
+        "r4 D1: stale 'for read_symbol only' sentence is gone",
+        "PASS" if "is for `read_symbol` only" not in reference else "FAIL",
+        "PASS",
+    )
+    check(
+        "r4 D1: row says replace_value refuses a TOML table",
+        reference,
+        "`replace_value` refuses a TOML table",
+    )
+    toml = "[a.b]\nx = 1\n[[bin]]\nname = 'x'\n"
+    listing = Applier(_write_temp("r4.toml", toml)).list_symbols()
+    os.remove(os.path.join(TESTS_DIR, "r4.toml"))
+    check("r4 D1: list_symbols lists a TOML table", listing, "object a.b")
+    check("r4 D1: list_symbols lists an array of tables", listing, "array bin")
+    check(
+        "r4 D1: array elements are not listed",
+        "PASS" if "bin.0" not in listing else "FAIL",
+        "PASS",
+    )
+    _exact(
+        "r4 D1: delete_key takes a listed TOML table",
+        _edit_result("r4.toml", toml, lambda a: a.delete_key("a.b")),
+        "[[bin]]\nname = 'x'\n",
+    )
+    _refused(
+        "r4 D1: replace_value refuses a TOML table",
+        _edit_result("r4.toml", toml, lambda a: a.replace_value("a.b", "{x = 2}")),
+        "'a.b' is a TOML table, which has no value to replace",
+    )
+
+    # D2: Python dict string keys are quoted; the documented forms work.
+    py = "CONFIG = {\n    'server': {'port': 1},\n    'timeout': 5,\n}\n"
+    _exact(
+        'r4 D2: CONFIG."timeout" replaces a Python dict value',
+        _edit_result("r4.py", py, lambda a: a.replace_value('CONFIG."timeout"', "9")),
+        py.replace("5", "9"),
+    )
+    _exact(
+        'r4 D2: CONFIG."server"."port" replaces a nested value',
+        _edit_result(
+            "r4.py", py, lambda a: a.replace_value('CONFIG."server"."port"', "9")
+        ),
+        py.replace("1", "9"),
+    )
+    _refused(
+        "r4 D2: an unquoted Python key is not a target",
+        _edit_result("r4.py", py, lambda a: a.replace_value("CONFIG.server.port", "9")),
+        "not found",
+    )
+    _exact(
+        "r4 D2: add_key into a nested Python dict, quoted parent",
+        _edit_result(
+            "r4.py",
+            py,
+            lambda a: a.add_key('CONFIG."server"', '"host"', '"h"'),
+        ),
+        py.replace("{'port': 1}", '{\'port\': 1, "host": "h"}'),
+    )
+    js = "const CONFIG = { server: { port: 1 } };\n"
+    _exact(
+        "r4 D2: the unquoted path works for a JS object",
+        _edit_result("r4.js", js, lambda a: a.replace_value("CONFIG.server.port", "9")),
+        js.replace("1", "9"),
+    )
+    check(
+        "r4 D2: REFERENCE.md shows the quoted Python form",
+        reference,
+        'CONFIG."server"."port"',
+    )
+    check(
+        "r4 D2: REFERENCE.md calls the unquoted form JS/TS",
+        reference,
+        "`CONFIG.timeout` for a module-level JS/TS object",
+    )
+    check(
+        "r4 D2: add_key text shows the quoted Python parent",
+        tools["add_key"].input_schema["properties"]["parent_target"]["description"],
+        "Python 'CONFIG.\"server\"'",
+    )
+
+    # R4-1: replace_value and delete_key mark the unquoted nested path JS/TS.
+    for name in ("replace_value", "delete_key"):
+        desc = tools[name].input_schema["properties"]["target"]["description"]
+        check(
+            f"r4 R4-1: {name} target text marks 'CONFIG.server.port' JS/TS only",
+            desc,
+            "JS/TS also 'CONFIG.server.port'",
+        )
+        check(
+            f"r4 R4-1: {name} target text does not offer it to Python",
+            "PASS" if "Python or JS/TS module-level dict" not in desc else "FAIL",
+            "PASS",
+        )
+    _refused(
+        "r4 R4-1: delete_key refuses the unquoted Python path",
+        _edit_result("r4.py", py, lambda a: a.delete_key("CONFIG.server.port")),
+        "not found",
+    )
+
+    # D3: 'X.list', 'default' and 'module.exports' are JS/TS only.
+    for name in ("append_to_array", "remove_from_array"):
+        desc = tools[name].input_schema["properties"]["target"]["description"]
+        check(
+            f"r4 D3: {name} target text marks the JS/TS names",
+            desc,
+            "JS/TS also 'X.list'",
+        )
+        check(
+            f"r4 D3: {name} target text does not offer 'X.list' to Python",
+            "PASS"
+            if "Python or JS/TS module-level list's name" not in desc
+            else "FAIL",
+            "PASS",
+        )
+        check(
+            f"r4 D3: {name} description does not offer object lists to Python",
+            "PASS" if "in an object" not in (tools[name].description or "") else "FAIL",
+            "PASS",
+        )
+        # R4-2: no stray one-word line left by an edit of the paragraph.
+        first = (tools[name].description or "").strip().split("\n\n")[0]
+        short = [ln for ln in first.splitlines()[:-1] if len(ln.strip()) < 20]
+        check(
+            f"r4 R4-2: {name} description has no stray short line",
+            "PASS" if not short else f"FAIL: {short}",
+            "PASS",
+        )
+    pylist = "CONFIG = {'items': [1, 2]}\nITEMS = [1]\n"
+    _refused(
+        "r4 D3: Python cannot reach a list inside a dict",
+        _edit_result("r4.py", pylist, lambda a: a.append_to_array("CONFIG.items", "3")),
+        "not found",
+    )
+    _exact(
+        "r4 D3: a Python module-level list is reached by name",
+        _edit_result("r4.py", pylist, lambda a: a.append_to_array("ITEMS", "3")),
+        pylist.replace("[1]", "[1, 3]"),
+    )
+    _exact(
+        "r4 D3: a JS object list is reached by X.list",
+        _edit_result(
+            "r4.js",
+            "const C = { list: [1] };\n",
+            lambda a: a.append_to_array("C.list", "2"),
+        ),
+        "const C = { list: [1, 2] };\n",
+    )
+
+    # D4: list_symbols outlines the first YAML document only.
+    yaml_text = "kind: A\nname: one\n---\nkind: B\nname: two\nspec:\n  replicas: 2\n"
+    listing = Applier(_write_temp("r4.yaml", yaml_text)).list_symbols()
+    os.remove(os.path.join(TESTS_DIR, "r4.yaml"))
+    check("r4 D4: list_symbols lists the first document", listing, "key kind")
+    check(
+        "r4 D4: list_symbols leaves out a later document's key",
+        "PASS" if "spec" not in listing else "FAIL",
+        "PASS",
+    )
+    _exact(
+        "r4 D4: replace_value reaches a key of a later document",
+        _edit_result(
+            "r4.yaml", yaml_text, lambda a: a.replace_value("spec.replicas", "3")
+        ),
+        yaml_text.replace("replicas: 2", "replicas: 3"),
+    )
+    check(
+        "r4 D4: REFERENCE.md says the YAML outline is the first document",
+        reference,
+        "A YAML file's outline covers its first document only",
+    )
+    check(
+        "r4 D4: list_symbols text says the YAML outline is the first document",
+        tools["list_symbols"].description or "",
+        "YAML: the first document",
+    )
+    with open(os.path.join(root, "ast_editor", "parser.py"), encoding="utf-8") as f:
+        parser_text = f.read()
+    check(
+        "r4 D4: the parser.py comment no longer says lookups read one document",
+        "PASS" if "read as the target lookups read it" not in parser_text else "FAIL",
+        "PASS",
+    )
+
+    check(
+        "r4: AST-EDITOR.md stays within 5000 characters",
+        "PASS" if len(ast_editor_md) <= 5000 else f"FAIL: {len(ast_editor_md)}",
+        "PASS",
+    )
 
 
 def test_sibling_placement():
@@ -40628,12 +41750,16 @@ if __name__ == "__main__":
     test_final_cpp_method_sections()
     test_final_ruby_clause_layout()
     test_feedback_jsonc_and_indent()
+    test_review_r2()
     test_feedback_index_paths()
+    test_review_r3()
     test_feedback_expression_bodies()
+    test_review_r1()
     test_feedback_nested_targets()
     test_feedback_reexports()
     test_feedback_entry_comments()
     test_feedback_js_arrays()
+    test_review_r4()
     test_feedback_config_outline()
     test_memory_use()
 

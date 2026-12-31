@@ -2,7 +2,7 @@ import importlib
 import json
 import os
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import NamedTuple
 
 from tree_sitter import Language, Node, Parser
@@ -778,7 +778,8 @@ def _count_label(count: int, noun: str) -> str:
 def _language(package: str, function: str = "language") -> Language:
     """The tree-sitter Language of a grammar package, imported on first use:
     a server that never opens a Ruby file never loads tree_sitter_ruby."""
-    return Language(getattr(importlib.import_module(package), function)())
+    factory: Callable[[], object] = getattr(importlib.import_module(package), function)
+    return Language(factory())
 
 
 class TreeSitterParser:
@@ -1295,7 +1296,20 @@ class TreeSitterParser:
                 ]
                 own = [c for c in found if self._scope(c.node) in scopes_of]
                 found = own or found
+            if scopes is not class_types:
+                # Function scopes: the target names every level of the path
+                # the declaration is listed under, and no two closures of
+                # one const's callbacks are one target.
+                found = [c for c in found if self._on_path(c.node, target)]
+                if found:
+                    self._refuse_closure_ambiguity(
+                        containers, target, i, class_types, types, scopes
+                    )
             return self.select(found, target)
+        if scopes is not class_types:
+            self._refuse_closure_ambiguity(
+                containers, target, i, class_types, types, scopes
+            )
         part = target.parts[i]
         found = [
             c
@@ -1314,6 +1328,61 @@ class TreeSitterParser:
             if node is not None:
                 return node
         return None
+
+    def _on_path(self, node: Node, target: Target) -> bool:
+        """Whether the dotted `target` names every scope that holds `node`
+        (scope_path), so that `process.save` is not the `save` of
+        `process.helper`. True for a node that an anonymous function holds,
+        which no target lists."""
+        found = self.scope_path(self._definition(node))
+        return found is None or ".".join(found[0]) == ".".join(target.parts[:-1])
+
+    def _refuse_closure_ambiguity(
+        self,
+        containers: list[Node],
+        target: Target,
+        i: int,
+        class_types: list[str],
+        types: list[str],
+        scopes: list[str],
+    ) -> None:
+        """Refuse a dotted target that two callbacks of one call-initialized
+        `const` both reach a declaration by from part i on (`reg.helper` or
+        `reg.helper.x` of `const reg = register(() => {...}, () => {...})`),
+        which list_symbols lists twice: the target names no one of them."""
+        for container in containers:
+            value = (
+                container.child_by_field_name("value")
+                if container.type == "variable_declarator"
+                else None
+            )
+            if value is None:
+                continue
+            functions = self.call_functions(value)
+            if len(functions) < 2:
+                continue
+            lines = []
+            for function in functions:
+                if i == len(target.parts) - 1:
+                    nodes = [
+                        c.node
+                        for c in self.candidates(function, target.names[-1], types)
+                        if self._on_path(c.node, target)
+                    ]
+                    hit = nodes[0] if nodes else None
+                else:
+                    hit = self._search_from(
+                        [function], target, i, class_types, types, scopes
+                    )
+                if hit is not None:
+                    lines.append(str(hit.start_point[0] + 1))
+            if len(lines) > 1:
+                shown = ", ".join(lines[:-1]) + " and " + lines[-1]
+                raise ApplierError(
+                    f"'{'.'.join(target.parts)}' is declared in several callbacks "
+                    f"(lines {shown}): edit the one you mean with your normal edit "
+                    "tool, or rewrite the const with replace_function"
+                )
 
     def _holds_functions(self, node: Node, name: str, class_types: list[str]) -> bool:
         """Whether the declaration `node` of `name` may be a container of a
@@ -2108,6 +2177,15 @@ class TreeSitterParser:
                 c.node.type in _JS_FUNCTIONS for c in match
             ):
                 match = [c for c in match if c.node.type in _JS_FUNCTIONS]
+            elif (
+                self.ext in GO_EXTS
+                and len(target.parts) == 1
+                and any(c.node.type == "function_declaration" for c in match)
+            ):
+                # A bare name that a top-level function shares with a
+                # receiver method names the function (`Server.Start` the
+                # method).
+                match = [c for c in match if c.node.type != "method_declaration"]
         symbols: dict[tuple[object, ...], list[Candidate]] = {}
         for c in match:
             overloads = c.function and self.ext in CPP_EXTS + (".java",)
@@ -3050,8 +3128,8 @@ class TreeSitterParser:
         descends into objects, mappings, tables and inline tables, never
         into arrays, so each entry is a key whose path is a target (see
         quote_config_segment). A top-level array is one entry with no path
-        and nothing follows it. YAML is read as the target lookups read it,
-        the first document only, and a key that is no plain or quoted
+        and nothing follows it. A YAML file lists its first document only
+        (the target lookups also reach later documents), and a key that is no plain or quoted
         scalar (`? [a, b]`) is left out.
         """
         root = self.tree.root_node
@@ -3285,20 +3363,19 @@ class TreeSitterParser:
         return self.source_bytes[node.start_byte : node.end_byte].decode("utf-8")
 
     def _extract_go_receiver_type(self, recv_param_list: Node) -> str | None:
-        """
-        Extract the receiver type name from a Go method_declaration's receiver
-        parameter list (e.g. '(c *Cache)' -> 'Cache', '(s Store)' -> 'Store').
-        """
         for param in recv_param_list.named_children:
             if param.type != "parameter_declaration":
                 continue
             for c in param.named_children:
+                # A generic receiver (`s *Server[T]`) names its type without the
+                # type parameters.
+                if c.type == "pointer_type":
+                    inner = [n for n in c.named_children if n.type != "type_arguments"]
+                    c = inner[0] if inner else c
+                if c.type == "generic_type":
+                    c = c.child_by_field_name("type") or c
                 if c.type == "type_identifier":
                     return self.node_text(c)
-                if c.type == "pointer_type":
-                    for sub in c.named_children:
-                        if sub.type == "type_identifier":
-                            return self.node_text(sub)
         return None
 
     def _find_go_method_by_receiver(
@@ -3696,18 +3773,54 @@ class TreeSitterParser:
             return None
         return None
 
+    def _in_local_call_const(self, node: Node) -> bool:
+        """Whether `node` sits in a callback of a `const` that a call
+        initializes and that a function holds (`const cb = useCallback(() =>
+        {...}, [])` in a component): list_symbols lists no local variable, so
+        nothing under it is listed, whatever its dotted name finds."""
+        chain: list[tuple[bool, bool]] = []
+        cur = node.parent
+        while cur is not None and cur.parent is not None:
+            if cur.type in _FUNCTION_SCOPES:
+                chain.append((False, True))
+            elif cur.type in JS_FUNCTION_VALUES:
+                owner = self._owner(cur)
+                data = False
+                if owner is not None:
+                    name, declarator = owner
+                    data = (
+                        declarator.type == "variable_declarator"
+                        and declarator.parent is not None
+                        and self.js_bound_function(declarator.parent, name) is None
+                    )
+                    cur = declarator
+                chain.append((data, True))
+            cur = cur.parent
+        chain.reverse()
+        return any(
+            data and any(function for _data, function in chain[:i])
+            for i, (data, _function) in enumerate(chain)
+        )
+
     def nested_path(self, node: Node, name: str) -> str | None:
         """The dotted target of `node`, a declaration of `name` that is a
         function nested in other functions (not one at the top level of its
         file or of a class there), or None if it is none, or an anonymous
         function holds it (scope_path)."""
-        if not self.bound_functions(node, name) or node.type in (
+        if node.type in ("lexical_declaration", "variable_declaration"):
+            # A const set by a call (`items.filter(cb)`, `useMemo(() => x)`)
+            # is data that list_symbols does not list as a function.
+            is_function = self.js_bound_function(node, name) is not None
+        else:
+            is_function = bool(self.bound_functions(node, name))
+        if not is_function or node.type in (
             "public_field_definition",
             "field_definition",
         ):
             return None
-        found = self.scope_path(self._definition(node))
-        if found is None or not found[1]:
+        definition = self._definition(node)
+        found = self.scope_path(definition)
+        if found is None or not found[1] or self._in_local_call_const(definition):
             return None
         return ".".join(found[0] + [name])
 

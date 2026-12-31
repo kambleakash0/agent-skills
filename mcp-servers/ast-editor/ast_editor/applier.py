@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+import time
 import warnings
 from typing import Any
 
@@ -147,6 +148,23 @@ def _yaml_value_text(content: str) -> str:
     if headers and "+" in headers[-1].group():
         return content
     return content.rstrip("\n")
+
+
+def _yaml_own_properties(text: str) -> set[str]:
+    """
+    The properties that the YAML value text `text` spells in front of its
+    value: `anchor` for `&a`, `tag` for `!t`, both for an alias (`*a`),
+    which takes none of an old value's. replace_value keeps the old value's
+    other properties (_yaml_kept_properties).
+    """
+    text = text.lstrip()
+    if text[:1] == "*":
+        return {"anchor", "tag"}
+    own: set[str] = set()
+    while (m := re.match(r"([&!])\S*(?:\s+|$)", text)) is not None:
+        own.add("anchor" if m.group(1) == "&" else "tag")
+        text = text[m.end() :]
+    return own
 
 
 def _yaml_content_end(node) -> int:
@@ -316,6 +334,8 @@ _JS_EXTS = JS_EXTS
 _CONFIG_EXTS = (".json", ".yml", ".yaml", ".toml")
 # The most lines list_symbols prints for a config file.
 _CONFIG_LIST_LIMIT = 300
+# The line (0-based) where tree-sitter stops reading a file: its rows are 15 bits.
+_PARSER_LINE_LIMIT = 32767
 
 # Comments and the whitespace after them at the start of some JS/TS text. A
 # block comment ends at its first `*/` (unrolled, so a run of comments splits
@@ -722,7 +742,10 @@ class Applier:
                 if shifts
                 else [None]
             )
-            result[rows.start : rows.stop] = kept if None in moved else moved
+            shifted = [line for line in moved if line is not None]
+            result[rows.start : rows.stop] = (
+                shifted if len(shifted) == len(moved) else kept
+            )
         return result
 
     def _literal_rows(self, lines: list[str]) -> list[tuple[range, bool]]:
@@ -1883,6 +1906,13 @@ class Applier:
             if pair is not None:
                 return self._fill_yaml_value(pair, content.lstrip("\n"))
         if not node:
+            kind = self._toml_table_kind(target)
+            if kind:
+                raise ApplierError(
+                    f"'{target}' is {kind}, which has no value to replace: replace "
+                    "one of its keys, or use delete_key and add_key (read_symbol "
+                    "shows its text)"
+                )
             raise self._config_missing(target, f"Target '{target}' not found")
 
         # Strip a leading newline from content. replace_value substitutes the
@@ -1959,8 +1989,9 @@ class Applier:
             content, self._get_indent(self.lines[source_bytes.count(b"\n", 0, start)])
         )
         if item:
-            # An item's lines hang under the text after its `- `.
-            content = self._indent_after_dash(content, self._column(start))
+            # An item's lines hang under the text after its `- `, not under
+            # an anchor or tag that stays in front of the new value.
+            content = self._indent_after_dash(content, self._column(node.start_byte))
         content_bytes = (prefix + content).encode("utf-8")
 
         new_bytes = source_bytes[:start] + content_bytes + source_bytes[end:]
@@ -1996,10 +2027,11 @@ class Applier:
         none.
         """
         props = [c for c in node.children if c.type in ("anchor", "tag")]
-        if not props or content.lstrip()[:1] in ("&", "!", "*"):
+        own = _yaml_own_properties(content)
+        if not props or len(own) == 2:
             return start, prefix
-        kept = self._yaml_kept_properties(node, content)
-        if len(kept) < len(props):
+        kept = self._yaml_kept_properties(node, content, own)
+        if own or len(kept) < len(props):
             # A tag that does not fit the new value goes; the rest stays.
             return start, "".join(kept_text + " " for kept_text in kept) + prefix
         value = next(
@@ -2010,17 +2042,21 @@ class Applier:
             return props[-1].end_byte, " " + prefix
         return value.start_byte, prefix
 
-    def _yaml_kept_properties(self, old, content: str) -> list[str]:
+    def _yaml_kept_properties(
+        self, old, content: str, own: frozenset[str] | set[str] = frozenset()
+    ) -> list[str]:
         """
         The anchor and tag of the YAML value node `old`, as written, that
         stay in front of `content` replacing it: not a tag of a core schema
-        type that the content is not (`!!map` before a scalar).
+        type that the content is not (`!!map` before a scalar), and not a
+        property of a kind in `own` (the content has an anchor or a tag of
+        its own).
         """
         source = self.parser.source_bytes
         kind = self._yaml_content_kind(content)
         kept = []
         for child in old.children:
-            if child.type not in ("anchor", "tag"):
+            if child.type not in ("anchor", "tag") or child.type in own:
                 continue
             text = source[child.start_byte : child.end_byte].decode("utf-8")
             if child.type == "tag" and not _yaml_tag_fits(text, kind):
@@ -3109,6 +3145,16 @@ class Applier:
         if not new_source.endswith("\n"):
             new_source += "\n"
         try:
+            if (nul := new_source.find("\0")) >= 0:
+                # Not text: the file would be unreadable afterwards (and
+                # some grammars take a NUL for the end of the input, so the
+                # syntax check would not see it).
+                raise ApplierError(
+                    f"Edit refused: the new text holds a NUL character "
+                    f"(U+0000) on line {new_source.count(chr(10), 0, nul) + 1}, "
+                    f"which can't be written to a text file. "
+                    f"{self.filepath} was not modified."
+                )
             try:
                 data = new_source.encode("utf-8")
             except UnicodeEncodeError as e:
@@ -3391,7 +3437,13 @@ class Applier:
             line = stdlib[0]
         advice = ""
         if cut_hint is not None:
-            shown = self._line_as_it_would_read(new_bytes, line)
+            # Only a line of the edited range: a grammar may report the
+            # enclosing construct (Ruby's `def f`), a line the edit left as
+            # it was, and showing it would mislead.
+            first, last = self._edited_lines(self.parser.source_bytes, new_bytes)
+            shown = None
+            if line is not None and first <= line <= last:
+                shown = self._line_as_it_would_read(new_bytes, line)
             if shown is not None:
                 problem += f"; line {line} would read `{shown}`"
             advice = f" {cut_hint}"
@@ -3401,6 +3453,22 @@ class Applier:
             "valid (the parser may not support very new or macro-heavy syntax), "
             "make this edit with your normal edit tool."
         )
+
+    @staticmethod
+    def _edited_lines(old: bytes, new: bytes) -> tuple[int, int]:
+        """The 1-based first and last line of `new` that differ from `old`:
+        the lines between the ones both start with and the ones both end
+        with. A pure deletion gives the one line after it."""
+        old_lines = old.split(b"\n")
+        new_lines = new.split(b"\n")
+        limit = min(len(old_lines), len(new_lines))
+        head = 0
+        while head < limit and old_lines[head] == new_lines[head]:
+            head += 1
+        tail = 0
+        while tail < limit - head and old_lines[-1 - tail] == new_lines[-1 - tail]:
+            tail += 1
+        return head + 1, max(len(new_lines) - tail, head + 1)
 
     @staticmethod
     def _line_as_it_would_read(data: bytes, line: int | None) -> str | None:
@@ -5127,9 +5195,9 @@ class Applier:
             inline = inline.rstrip("\n")
             # The old value's anchor and tag stay in front of the new one,
             # unless it has its own, or is an alias.
-            props = " ".join(self._yaml_kept_properties(old, content))
-            if inline.lstrip()[:1] in ("&", "!", "*"):
-                props = ""
+            props = " ".join(
+                self._yaml_kept_properties(old, content, _yaml_own_properties(inline))
+            )
             head = (
                 " " + " ".join(part for part in (props, inline) if part)
                 if props or inline
@@ -5536,6 +5604,28 @@ class Applier:
         `fallback`."""
         return ApplierError(self.parser.config_miss(target) or fallback)
 
+    def _toml_table_kind(self, target: str) -> str | None:
+        """What the TOML path `target` names when it is a [table] or an
+        [[array]] of tables (or one of its elements, or a parent that only
+        its subtables' headers spell), as `a TOML table`, `a TOML array of
+        tables` or `an element of a TOML array of tables`; None for a
+        file that is no TOML, or a path that names no table."""
+        if self.parser.ext != ".toml":
+            return None
+        root = self.parser.tree.root_node
+        try:
+            if not self.parser.toml_table_group(root, target):
+                return None
+            want = tuple(self.parser.toml_resolve(root, toml_key_names(target)))
+        except ApplierError:
+            return None
+        arrays = self.parser.toml_layout(root)[1]
+        if want in arrays:
+            return "a TOML array of tables"
+        if want[:-1] in arrays:
+            return "an element of a TOML array of tables"
+        return "a TOML table"
+
     def _delete_yaml_item(self, seq, item) -> str:
         """Delete an item of a YAML block sequence with all its lines. The
         only item leaves `[]` after the key (_empty_yaml_sequence)."""
@@ -5555,6 +5645,24 @@ class Applier:
         line of its parent's `-` (`- a: 1`). The only entry leaves `{}`."""
         entries = self.parser.yaml_entries(mapping)
         return self._delete_yaml_inline_start(entries, entries.index(pair), "{}")
+
+    def _yaml_end_notes(self, end_line: int, column: int) -> int:
+        """The line that a deleted YAML block mapping entry (at `column`) is cut
+        through, `end_line` the one after its content: the comment lines that
+        follow it and are indented deeper than the entry go with it when nothing
+        but comments and blank lines is left in the file, as no later key or item
+        is there for them to belong to."""
+        rest = self.lines[end_line:]
+        if any(ln.strip() and not ln.lstrip().startswith("#") for ln in rest):
+            return end_line
+        cut = end_line
+        for row, ln in enumerate(rest, end_line):
+            if not ln.strip():
+                continue
+            if len(ln) - len(ln.lstrip()) <= column:
+                break
+            cut = row + 1
+        return cut
 
     def _before_comment_lines(self, end: int, stop: int) -> int:
         """The byte to cut the text from `end` (the end of what is deleted) up
@@ -5691,6 +5799,12 @@ class Applier:
         # YAML block mappings / TOML tables: remove the pair's line(s)
         start_line = pair.start_point[0]
         end_line = pair.end_point[0] + 1
+        if pair.type == "block_mapping_pair":
+            # The comment lines after its content belong to what follows it.
+            end_line = min(
+                end_line, self._content_row(_yaml_content_end(pair), pair) + 1
+            )
+            end_line = self._yaml_end_notes(end_line, pair.start_point[1])
         self.lines = self.lines[:start_line] + self.lines[end_line:]
         return self._save()
 
@@ -7592,13 +7706,61 @@ class Applier:
                 walk.counting = True
             more += 1
         if not lines:
-            return "(no keys found)"
-        if more:
+            lines.append("(no keys found)")
+        elif more:
             noun = "key" if more == 1 else "keys"
             lines.append(
                 f"... ({more} more {noun}; read a part with read_symbol('{hint}'))"
             )
+        root = self.parser.tree.root_node
+        src = self.parser.source_bytes
+        if (
+            root.end_point[0] >= _PARSER_LINE_LIMIT
+            and root.end_byte < len(src)
+            and src[root.end_byte :].strip()
+        ):
+            # The parser stopped at its line limit (it counts lines in 15
+            # bits): the file may well be valid, so no syntax error is claimed.
+            lines.append(
+                f"(the parser could not read past line {root.end_point[0] + 1} "
+                "of this large file; the list is incomplete)"
+            )
+        elif line := self._config_error_line():
+            lines.append(
+                f"(the file has a syntax error near line {line}; "
+                "the list may be incomplete)"
+            )
         return "\n".join(lines)
+
+    def _config_error_line(self) -> int:
+        """The line (1-based) of the first syntax error of the JSON, YAML or
+        TOML file, or 0 when it parses. A TOML file that the grammar takes but
+        the standard library's parser refuses (a key defined twice) counts,
+        at the line that parser names."""
+        bad = first_syntax_error(self.parser.tree.root_node)
+        if bad is not None:
+            return bad.start_point[0] + 1
+        if self.parser.ext == ".json":
+            # The grammar takes several values one after the other.
+            values = [
+                c
+                for c in self.parser.tree.root_node.named_children
+                if "comment" not in c.type
+            ]
+            return values[1].start_point[0] + 1 if len(values) > 1 else 0
+        if self.parser.ext != ".toml":
+            return 0
+        if sys.version_info < (3, 11):
+            # tomllib is new in Python 3.11.
+            return 0
+        import tomllib
+
+        try:
+            tomllib.loads(self.parser.source_code)
+        except (tomllib.TOMLDecodeError, ValueError) as e:
+            m = re.search(r"at line (\d+)", str(e))
+            return int(m.group(1)) if m else 1
+        return 0
 
     def _list_scope(
         self,
@@ -8173,6 +8335,13 @@ class Applier:
         """
         node = self.parser.find_node_by_name(target)
         if not node:
+            kind = self._toml_table_kind(target)
+            if kind:
+                raise ApplierError(
+                    f"'{target}' is {kind}, which has no signature "
+                    "(depth='signature' is for functions and class headers); read it "
+                    "with depth='full'"
+                )
             raise self._config_missing(
                 target, f"Target '{target}' not found in {self.filepath}"
             )
@@ -8507,8 +8676,14 @@ class Applier:
                 )
                 else "replace_value"
             )
+            what = (
+                "a call whose function argument is an arrow function with an "
+                "expression body"
+                if via_call
+                else "an arrow function with an expression body"
+            )
             raise ApplierError(
-                f"'{target}' is an arrow function with an expression body "
+                f"'{target}' is {what} "
                 f"(`(...) => expression`), not a block of statements: edit part of "
                 f"the expression with replace_in_body, or rewrite it with {tool}"
             )
@@ -8545,12 +8720,29 @@ class Applier:
         if len(functions) > 1:
             rows = [str(f.start_point[0] + 1) for f in functions]
             lines = ", ".join(rows[:-1]) + " and " + rows[-1]
+            named = self._lists_closures(target)
+            advice = (
+                "target a named closure from list_symbols, or use replace_function"
+                if named
+                else "no closure is listed under it: rewrite the const with "
+                "replace_function, or edit it with your normal edit tool"
+            )
             raise ApplierError(
                 f"'{target}' is a call with {len(functions)} function arguments "
-                f"(lines {lines}): target a named closure from list_symbols, or use "
-                "replace_function"
+                f"(lines {lines}): {advice}"
             )
         return functions[0]
+
+    def _lists_closures(self, target: str) -> bool:
+        """Whether list_symbols lists a symbol under the dotted `target` (a
+        function, class or method that a callback of the call initializing the
+        const declares): then it is a target for a body tool."""
+        prefix = f"{target}."
+        for line in self.list_symbols().splitlines():
+            parts = line.strip().split(" ", 2)
+            if len(parts) > 1 and parts[1].startswith(prefix):
+                return True
+        return False
 
     def _empty_method(self, func_node) -> bool:
         """Whether func_node is a Ruby method with an empty body (`def f`
@@ -9266,10 +9458,28 @@ class Applier:
         by_start: dict[str, tuple[int, str]] = {}
         for number, line in body_lines:
             by_start.setdefault(line[:200], (number, line))
-        close = difflib.get_close_matches(first[:200], list(by_start), n=1, cutoff=0.6)
-        if not close:
+        # Like difflib.get_close_matches(n=1, cutoff=0.6) (the best score, a
+        # tie going to the larger text), but with a time budget: lines that
+        # pass the cheap bounds are compared in full, each costing up to the
+        # product of the two lengths, and a body whose comparisons take
+        # longer than that (a huge one of long, similar lines) gets no hint
+        # rather than a slow refusal.
+        matcher = difflib.SequenceMatcher()
+        matcher.set_seq2(first[:200])
+        best: tuple[float, str] | None = None
+        deadline = time.monotonic() + 0.4
+        for count, start in enumerate(by_start):
+            if count % 16 == 15 and time.monotonic() > deadline:
+                return ""
+            matcher.set_seq1(start)
+            if matcher.real_quick_ratio() < 0.6 or matcher.quick_ratio() < 0.6:
+                continue
+            score = matcher.ratio()
+            if score >= 0.6 and (best is None or (score, start) > best):
+                best = (score, start)
+        if best is None:
             return ""
-        number, line = by_start[close[0]]
+        number, line = by_start[best[1]]
         return f"Closest line: {number}: `{self._shorten(line)}`"
 
     def _shifted_matches(
@@ -9778,7 +9988,10 @@ class Applier:
                 if shifts
                 else [None]
             )
-            result[rows.start : rows.stop] = kept if None in moved else moved
+            shifted = [line for line in moved if line is not None]
+            result[rows.start : rows.stop] = (
+                shifted if len(shifted) == len(moved) else kept
+            )
         return result
 
     def _deleted_span(self, start: int, end: int) -> tuple[int, int]:
@@ -10617,6 +10830,11 @@ class Applier:
 
         name_nodes = stmt.children_by_field_name("name")
         existing = [self.parser.node_text(n) for n in name_nodes]
+        for n in name_nodes:
+            alias = n.child_by_field_name("alias")
+            if n.type == "aliased_import" and alias is not None:
+                # `a as aa` binds `aa`.
+                existing.append(self.parser.node_text(alias))
         if name in existing:
             return "Name already present -- no change made"
         if not name_nodes:
@@ -10664,10 +10882,10 @@ class Applier:
                 f"Cannot add to an empty named {what} list -- use add_import instead"
             )
 
-        # Dedupe against existing specifier names (not aliases)
+        # Dedupe against the existing specifiers: the name each imports or
+        # re-exports and the one it binds or exports (`z as zed` has both).
         for spec in specs:
-            name_node = spec.child_by_field_name("name")
-            if name_node and self.parser.node_text(name_node) == name:
+            if name in self._js_spec_names(spec):
                 return "Name already present -- no change made"
 
         # One name per line or inline, as the braces have them.
@@ -10727,6 +10945,17 @@ class Applier:
         index = _sorted_index([keys(imported(node, src)) for node in names], keys(text))
         return len(names) if index is None else index
 
+    def _js_spec_names(self, spec) -> set[str]:
+        """The names of an import or export specifier: the one it imports
+        or re-exports and, with an alias, the one it binds or exports
+        (`z as zed` has `z` and `zed`)."""
+        found = set()
+        for field in ("name", "alias"):
+            node = spec.child_by_field_name(field)
+            if node is not None:
+                found.add(self.parser.node_text(node))
+        return found
+
     def _find_js_named_import(self, module: str, name: str | None = None):
         """For JS/TS: find `import { ... } from "module"` matching the module,
         else `export { ... } from "module"`. A module can have several of
@@ -10767,8 +10996,7 @@ class Applier:
             return None, None, []
         for match in found:
             for spec in match[2]:
-                name_node = spec.child_by_field_name("name")
-                if name_node is not None and self.parser.node_text(name_node) == name:
+                if name in self._js_spec_names(spec):
                     return match
         for match in found:
             if not any(c.type == "type" for c in match[0].children):
@@ -12368,6 +12596,13 @@ class Applier:
         """
         node = self.parser.find_node_by_name(target)
         if not node:
+            kind = self._toml_table_kind(target)
+            if kind:
+                raise ApplierError(
+                    f"'{target}' is {kind}, which has no interface "
+                    "(depth='interface' is for classes and functions); read it "
+                    "with depth='full'"
+                )
             raise ApplierError(f"Target '{target}' not found in {self.filepath}")
 
         ext = self.parser.ext
@@ -13564,10 +13799,11 @@ class Applier:
         as a line break inside an inline table (a value on several lines goes
         into one as `{ a = {\\n b = 1\\n} }`): the result would be a file that
         other tools refuse. A file that is not valid already is not guarded."""
-        try:
-            import tomllib
-        except ImportError:
+        if sys.version_info < (3, 11):
+            # tomllib is new in Python 3.11.
             return
+        import tomllib
+
         try:
             tomllib.loads(self.parser.source_code)
         except (tomllib.TOMLDecodeError, ValueError):
@@ -13575,9 +13811,36 @@ class Applier:
         try:
             tomllib.loads(new_source)
         except (tomllib.TOMLDecodeError, ValueError) as e:
+            hint = ""
+            if "inline table" in str(e) or self._toml_error_in_inline_table(
+                new_source, str(e)
+            ):
+                hint = (
+                    " (TOML 1.0 allows no line break inside an inline table, except "
+                    "within an array or a multi-line string in it: write the value "
+                    "on one line.)"
+                )
             raise ApplierError(
-                f"Edit refused: the result would not be valid TOML ({e}), which the file is. "
-                f"{self.filepath} was not modified. (TOML 1.0 allows no line break inside an "
-                "inline table, except within an array or a multi-line string in it: write the "
-                "value on one line.)"
+                f"Edit refused: the result would not be valid TOML ({e}), although "
+                f"the file is valid. {self.filepath} was not modified.{hint}"
             ) from e
+
+    def _toml_error_in_inline_table(self, new_source: str, reason: str) -> bool:
+        """Whether the line that the standard library's TOML parser names in
+        `reason` is inside an inline table of `new_source` that spans several
+        lines (a line break inside one is what TOML 1.0 refuses)."""
+        m = re.search(r"at line (\d+)", reason)
+        if m is None:
+            return False
+        row = int(m.group(1)) - 1
+        stack = [self.parser.parse(new_source.encode("utf-8")).root_node]
+        while stack:
+            node = stack.pop()
+            if (
+                node.type == "inline_table"
+                and node.start_point[0] != node.end_point[0]
+                and node.start_point[0] <= row <= node.end_point[0]
+            ):
+                return True
+            stack.extend(node.children)
+        return False
