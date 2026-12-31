@@ -1,6 +1,7 @@
 import os
 import shutil
 import sys
+import time
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from ast_editor.applier import Applier, ApplierError
@@ -714,6 +715,468 @@ def test_feedback_tool_errors():
         server.replace_function.__name__,
         "replace_function",
     )
+
+
+def test_feedback_export_signatures():
+    print("\n═══ replace_signature and a symbol's own `export` ═══")
+
+    def sig(target, new_signature):
+        return lambda a: a.replace_signature(target, new_signature)
+
+    def refusal(target, form):
+        return (
+            f"REFUSED: '{target}' is exported with `{form}`: a new signature may "
+            "repeat that or leave it out; to change how it is exported, use "
+            "replace_function"
+        )
+
+    ts = (
+        "export function a(x: number): number {\n  return x;\n}\n\n"
+        "export default function c(y: string) {\n  return y;\n}\n\n"
+        "function plain(a: number) {\n  return a;\n}\n"
+    )
+    ts_a = ts.replace(
+        "export function a(x: number): number",
+        "export function a(x: number, y: number): number",
+    )
+    ts_c = ts.replace(
+        "export default function c(y: string)",
+        "export default function c(y: string, z: number)",
+    )
+    ts_plain = ts.replace(
+        "\nfunction plain(a: number)", "\nexport function plain(a: number, b: number)"
+    )
+
+    # (label, file name, content, target, new signature, expected file)
+    cases = [
+        (
+            "export repeated",
+            "es1.ts",
+            ts,
+            "a",
+            "export function a(x: number, y: number): number",
+            ts_a,
+        ),
+        (
+            "export left out",
+            "es2.ts",
+            ts,
+            "a",
+            "function a(x: number, y: number): number",
+            ts_a,
+        ),
+        (
+            "export default repeated",
+            "es3.ts",
+            ts,
+            "c",
+            "export default function c(y: string, z: number)",
+            ts_c,
+        ),
+        (
+            "export default left out",
+            "es4.ts",
+            ts,
+            "c",
+            "function c(y: string, z: number)",
+            ts_c,
+        ),
+        (
+            "a function that is not exported gets the export the signature brings",
+            "es5.ts",
+            ts,
+            "plain",
+            "export function plain(a: number, b: number)",
+            ts_plain,
+        ),
+        (
+            "an indented signature",
+            "es6.ts",
+            ts,
+            "a",
+            "    export function a(x: number, y: number): number",
+            ts_a,
+        ),
+        (
+            "blank lines, then export on a line of its own",
+            "es7.ts",
+            ts,
+            "a",
+            "\n\nexport\nfunction a(x: number, y: number): number",
+            ts_a,
+        ),
+        (
+            "several spaces after export",
+            "es8.ts",
+            ts,
+            "c",
+            "export   default   function c(y: string, z: number)",
+            ts_c,
+        ),
+        (
+            "a comment between export and the function stays",
+            "es9.ts",
+            ts,
+            "a",
+            "export /* new */ function a(x: number, y: number): number",
+            ts_a.replace("export function a", "export /* new */ function a"),
+        ),
+        (
+            "parameters on several lines",
+            "es10.ts",
+            ts,
+            "a",
+            "export function a(\n  x: number,\n  y: number,\n): number",
+            ts.replace(
+                "export function a(x: number): number",
+                "export function a(\n  x: number,\n  y: number,\n): number",
+            ),
+        ),
+        (
+            "async generator",
+            "es11.ts",
+            "export async function* g(x: number) {\n  yield x;\n}\n",
+            "g",
+            "export async function* g(x: number, y: number)",
+            "export async function* g(x: number, y: number) {\n  yield x;\n}\n",
+        ),
+        (
+            "async function",
+            "es12.ts",
+            "export async function g(x: number) {\n  return x;\n}\n",
+            "g",
+            "export async function g(x: number): Promise<number>",
+            "export async function g(x: number): Promise<number> {\n  return x;\n}\n",
+        ),
+        (
+            "anonymous default export",
+            "es13.ts",
+            "export default async function (x: number) {\n  return x;\n}\n",
+            "default",
+            "export default async function (x: number, y: number)",
+            "export default async function (x: number, y: number) {\n  return x;\n}\n",
+        ),
+        (
+            "class",
+            "es14.ts",
+            "export class K extends B {\n  m() {}\n}\n",
+            "K",
+            "export class K extends C",
+            "export class K extends C {\n  m() {}\n}\n",
+        ),
+        (
+            "abstract class",
+            "es15.ts",
+            "export abstract class A<T> {\n  abstract m(): void;\n}\n",
+            "A",
+            "export abstract class A<T, U>",
+            "export abstract class A<T, U> {\n  abstract m(): void;\n}\n",
+        ),
+        (
+            "default class",
+            "es16.ts",
+            "export default class D {\n  m() {}\n}\n",
+            "D",
+            "export default class D extends B",
+            "export default class D extends B {\n  m() {}\n}\n",
+        ),
+        (
+            "default abstract class",
+            "es17.ts",
+            "export default abstract class D {\n  m() {}\n}\n",
+            "D",
+            "export default abstract class D extends B",
+            "export default abstract class D extends B {\n  m() {}\n}\n",
+        ),
+        (
+            "a decorator before the export stays",
+            "es18.ts",
+            "@dec\nexport class K {\n  m() {}\n}\n",
+            "K",
+            "export class K extends B",
+            "@dec\nexport class K extends B {\n  m() {}\n}\n",
+        ),
+        (
+            "arrow function bound to a constant",
+            "es19.ts",
+            "export const f = async (x: number) => {\n  return x;\n};\n",
+            "f",
+            "export const f = async (x: number, y: number) =>",
+            "export const f = async (x: number, y: number) => {\n  return x;\n};\n",
+        ),
+        (
+            "constant, export left out",
+            "es20.ts",
+            "export const f = async (x: number) => {\n  return x;\n};\n",
+            "f",
+            "const f = async (x: number, y: number) =>",
+            "export const f = async (x: number, y: number) => {\n  return x;\n};\n",
+        ),
+        (
+            "arrow function, only the function's head",
+            "es21.ts",
+            "export const f = async (x: number) => {\n  return x;\n};\n",
+            "f",
+            "async (x: number, y: number) =>",
+            "export const f = async (x: number, y: number) => {\n  return x;\n};\n",
+        ),
+        (
+            "an arrow function head that starts like export",
+            "es22.ts",
+            "export const g = (exportAsync) => exportAsync;\n",
+            "g",
+            "exportAsync =>",
+            "export const g = exportAsync => exportAsync;\n",
+        ),
+        (
+            "export declare, repeated",
+            "es23.ts",
+            "export declare function e(z: number): void;\n",
+            "e",
+            "export declare function e(z: number, w: number): void;",
+            "export declare function e(z: number, w: number): void;\n",
+        ),
+        (
+            "export declare, as read_symbol gives it",
+            "es24.ts",
+            "export declare function e(z: number): void;\n",
+            "e",
+            "declare function e(z: number, w: number): void",
+            "export declare function e(z: number, w: number): void;\n",
+        ),
+        (
+            "export declare class",
+            "es25.ts",
+            "export declare class C {\n  m(): void;\n}\n",
+            "C",
+            "export declare class C extends B",
+            "export declare class C extends B {\n  m(): void;\n}\n",
+        ),
+        (
+            "interface",
+            "es26.ts",
+            "export interface I {\n  a: number;\n}\n",
+            "I",
+            "export interface I extends J",
+            "export interface I extends J {\n  a: number;\n}\n",
+        ),
+        (
+            "enum",
+            "es27.ts",
+            "export enum E {\n  A,\n}\n",
+            "E",
+            "export const enum E",
+            "export const enum E {\n  A,\n}\n",
+        ),
+        (
+            "namespace, and a function in it that is not exported",
+            "es28.ts",
+            "export namespace N {\n  function f(x: number) {}\n}\n",
+            "N.f",
+            "export function f(x: number, y: number)",
+            "export namespace N {\n  export function f(x: number, y: number) {}\n}\n",
+        ),
+        (
+            "a method of an exported class",
+            "es29.ts",
+            "export class K {\n  m(x: number) {}\n}\n",
+            "K.m",
+            "m(x: number, y: number)",
+            "export class K {\n  m(x: number, y: number) {}\n}\n",
+        ),
+        (
+            "a method named like the keyword's start",
+            "es30.ts",
+            "export class K {\n  exportAll(x: number) {}\n}\n",
+            "K.exportAll",
+            "exportAll(x: number, y: number)",
+            "export class K {\n  exportAll(x: number, y: number) {}\n}\n",
+        ),
+        (
+            "a function whose name starts with export",
+            "es31.ts",
+            "export function exportAll(x: number) {}\n",
+            "exportAll",
+            "export function exportAll(x: number, y: number)",
+            "export function exportAll(x: number, y: number) {}\n",
+        ),
+        (
+            "js function",
+            "es32.js",
+            "export function a(x) {\n  return x;\n}\n",
+            "a",
+            "export function a(x, y)",
+            "export function a(x, y) {\n  return x;\n}\n",
+        ),
+        (
+            "js default function",
+            "es33.js",
+            "export default function c(y) {\n  return y;\n}\n",
+            "c",
+            "export default function c(y, z)",
+            "export default function c(y, z) {\n  return y;\n}\n",
+        ),
+        (
+            "js constant",
+            "es34.js",
+            "export const f = async (x) => {\n  return x;\n};\n",
+            "f",
+            "export const f = async (x, y) =>",
+            "export const f = async (x, y) => {\n  return x;\n};\n",
+        ),
+        (
+            "js class",
+            "es35.jsx",
+            "export class K {\n  m() {}\n}\n",
+            "K",
+            "export class K extends B",
+            "export class K extends B {\n  m() {}\n}\n",
+        ),
+        (
+            "js function that is not exported",
+            "es36.mjs",
+            "function a(x) {\n  return x;\n}\n",
+            "a",
+            "export function a(x, y)",
+            "export function a(x, y) {\n  return x;\n}\n",
+        ),
+        (
+            "tsx function",
+            "es37.tsx",
+            "export function A(p: P) {\n  return <div />;\n}\n",
+            "A",
+            "export function A(p: P, q: Q)",
+            "export function A(p: P, q: Q) {\n  return <div />;\n}\n",
+        ),
+        (
+            "a block comment between export and const stays",
+            "es38.ts",
+            "export const f = (x: number) => x;\n",
+            "f",
+            "export /* new */ const f = (x: number, y: number) =>",
+            "export /* new */ const f = (x: number, y: number) => x;\n",
+        ),
+        (
+            "a line comment between export and const stays",
+            "es39.ts",
+            "export const f = (x: number) => x;\n",
+            "f",
+            "export // new\nconst f = (x: number, y: number) =>",
+            "export // new\nconst f = (x: number, y: number) => x;\n",
+        ),
+        (
+            "a comment before const, export left out",
+            "es41.ts",
+            "export const f = (x: number) => x;\n",
+            "f",
+            "/* new */ const f = (x: number, y: number) =>",
+            "export /* new */ const f = (x: number, y: number) => x;\n",
+        ),
+        (
+            "comments between export and default are dropped with them",
+            "es42.ts",
+            ts,
+            "c",
+            "export /* a */ // b\n default function c(y: string, z: number)",
+            ts_c,
+        ),
+    ]
+    for label, name, content, target, new_signature, expected in cases:
+        _exact(
+            f"replace_signature, {label}",
+            _edit_result(name, content, sig(target, new_signature)),
+            expected,
+        )
+
+    # A run of comments after `export` takes linear time: it once doubled
+    # with each comment, so 30 of them would have hung the server.
+    started = time.time()
+    many = _edit_result(
+        "es43.ts",
+        ts,
+        sig("a", "export " + "/**/ " * 40 + "function a(x: number, y: number): number"),
+    )
+    _exact(
+        "replace_signature, 40 comments after export are quick",
+        many
+        if time.time() - started < 5
+        else "took " + str(time.time() - started) + " seconds",
+        ts_a.replace("export function a", "export " + "/**/ " * 40 + "function a"),
+    )
+
+    # CRLF files keep their line endings.
+    crlf = ts.replace("\n", "\r\n")
+    _exact(
+        "replace_signature, export repeated in a CRLF file",
+        _edit_result(
+            "es40.ts",
+            crlf,
+            sig("a", "export function a(\r\n  x: number,\r\n  y: number\r\n): number"),
+            "\r\n",
+        ),
+        crlf.replace(
+            "export function a(x: number): number",
+            "export function a(\r\n  x: number,\r\n  y: number\r\n): number",
+        ),
+    )
+
+    # An export of another form than the symbol's is refused, file unchanged.
+    refusals = [
+        (
+            "export default for an export function",
+            "es50.ts",
+            ts,
+            "a",
+            "export default function a(x: number, y: number): number",
+            "export",
+        ),
+        (
+            "export for an export default function",
+            "es51.ts",
+            ts,
+            "c",
+            "export function c(y: string, z: number)",
+            "export default",
+        ),
+        (
+            "export default with a comment between",
+            "es52.ts",
+            ts,
+            "a",
+            "export /* d */ default function a(x: number)",
+            "export",
+        ),
+        (
+            "export default for a class",
+            "es53.ts",
+            "export class K {\n  m() {}\n}\n",
+            "K",
+            "export default class K",
+            "export",
+        ),
+        (
+            "export for a default class",
+            "es54.js",
+            "export default class K {\n  m() {}\n}\n",
+            "K",
+            "export class K extends B",
+            "export default",
+        ),
+        (
+            "export default for a constant",
+            "es55.ts",
+            "export const f = (x: number) => x;\n",
+            "f",
+            "export default const f = (x: number, y: number) =>",
+            "export",
+        ),
+    ]
+    for label, name, content, target, new_signature, form in refusals:
+        _exact(
+            f"replace_signature refuses {label}",
+            _edit_result(name, content, sig(target, new_signature)),
+            refusal(target, form),
+        )
 
 
 def test_feedback_argument_names():
@@ -2809,6 +3272,185 @@ def test_feedback_remove_import():
         "remove_import (a file type without imports)",
         _edit_result("m.json", '{"a": 1}\n', lambda a: a.remove_import("import os")),
         "REFUSED: remove_import is not supported for file type .json",
+    )
+
+
+def test_feedback_partial_statement_hint():
+    print("\n═══ delete_in_body / replace_in_body: a cut statement says why ═══")
+
+    fallback = (
+        "If you are sure the code is valid (the parser may not support very new "
+        "or macro-heavy syntax), make this edit with your normal edit tool."
+    )
+    cut = (
+        "The snippet may start or end inside a statement: delete whole "
+        "statements or lines, or use replace_in_body with the text that should stay."
+    )
+    swap = (
+        "old_snippet may start or end inside a statement, or new_snippet may be "
+        "incomplete code: replace whole statements or lines."
+    )
+
+    def refused(name, source, action, newline="\n"):
+        """The refusal with the file's path shown as <p>."""
+        path = os.path.join(TESTS_DIR, name)
+        return _edit_result(name, source, action, newline).replace(path, "<p>")
+
+    ts = "function f() {\n  const x = 1;\n  let total = compute(x) + 2;\n  return total;\n}\n"
+    py = "def f():\n    x = 1\n    y = x + 2\n    return y\n"
+
+    _exact(
+        "delete_in_body (ts, cut inside a statement: the line as it would read)",
+        refused("b.ts", ts, lambda a: a.delete_in_body("f", "let total")),
+        "REFUSED: Edit refused: the result would have a syntax error at line 3, "
+        "column 4 (cannot parse '='); line 3 would read `= compute(x) + 2;`. "
+        f"{cut} <p> was not modified. {fallback}",
+    )
+    _exact(
+        "delete_in_body (py, cut across two statements)",
+        refused("m.py", py, lambda a: a.delete_in_body("f", "x = 1\n    y")),
+        "REFUSED: Edit refused: the result would have a syntax error at line 2, "
+        "column 6 (cannot parse '='); line 2 would read `= x + 2`. "
+        f"{cut} <p> was not modified. {fallback}",
+    )
+    _exact(
+        "replace_in_body (py, unbalanced new_snippet)",
+        refused("m.py", py, lambda a: a.replace_in_body("f", "return y", "return (y")),
+        "REFUSED: Edit refused: the result would have a syntax error at line 4, "
+        "column 5 (cannot parse 'return (y'); line 4 would read `return (y`. "
+        f"{swap} <p> was not modified. {fallback}",
+    )
+    _exact(
+        "replace_in_body (ts, missing paren: error on the line of the edit)",
+        refused(
+            "b.ts", ts, lambda a: a.replace_in_body("f", "compute(x)", "compute(x")
+        ),
+        "REFUSED: Edit refused: the result would have a syntax error at line 3, "
+        "column 28 (missing ')'); line 3 would read `let total = compute(x + 2;`. "
+        f"{swap} <p> was not modified. {fallback}",
+    )
+    _exact(
+        "delete_in_body (c)",
+        refused(
+            "m.c",
+            "int f(void) {\n  int x = 1;\n  int y = x + 2;\n  return y;\n}\n",
+            lambda a: a.delete_in_body("f", "int y"),
+        ),
+        "REFUSED: Edit refused: the result would have a syntax error at line 3, "
+        "column 4 (cannot parse '='); line 3 would read `= x + 2;`. "
+        f"{cut} <p> was not modified. {fallback}",
+    )
+    _exact(
+        "delete_in_body (java)",
+        refused(
+            "A.java",
+            "class A {\n  int f() {\n    int x = 1;\n    int y = x + 2;\n    return y;\n  }\n}\n",
+            lambda a: a.delete_in_body("A.f()", "int y"),
+        ),
+        "REFUSED: Edit refused: the result would have a syntax error at line 4, "
+        "column 6 (cannot parse '='); line 4 would read `= x + 2;`. "
+        f"{cut} <p> was not modified. {fallback}",
+    )
+    _exact(
+        "delete_in_body (CRLF: no carriage return in the line)",
+        refused("b.ts", ts, lambda a: a.delete_in_body("f", "let total"), "\r\n"),
+        "REFUSED: Edit refused: the result would have a syntax error at line 3, "
+        "column 4 (cannot parse '='); line 3 would read `= compute(x) + 2;`. "
+        f"{cut} <p> was not modified. {fallback}",
+    )
+    _exact(
+        "delete_in_body (tabs and non-ASCII before the error)",
+        refused(
+            "b.ts",
+            "function f() {\n\tconst s = 'é';\n\tlet ñ = compute(s) + 'ü';\n\treturn ñ;\n}\n",
+            lambda a: a.delete_in_body("f", "let ñ"),
+        ),
+        "REFUSED: Edit refused: the result would have a syntax error at line 3, "
+        "column 3 (cannot parse '='); line 3 would read `= compute(s) + 'ü';`. "
+        f"{cut} <p> was not modified. {fallback}",
+    )
+    _exact(
+        "replace_in_body (an arrow's expression body)",
+        refused(
+            "b.ts",
+            "const g = (a) => a + 1;\n",
+            lambda a: a.replace_in_body("g", "a + 1", "a +"),
+        ),
+        "REFUSED: Edit refused: the result would have a syntax error at line 1, "
+        "column 20 (cannot parse '+'); line 1 would read `const g = (a) => a +;`. "
+        f"{swap} <p> was not modified. {fallback}",
+    )
+    long_line = refused(
+        "b.ts",
+        "function f() {\n  return `a`;\n}\n",
+        lambda a: a.replace_in_body("f", "return `a`;", "return `" + "x" * 300 + " ("),
+    )
+    check(
+        "replace_in_body (a long line is shortened to 160 characters)",
+        long_line,
+        "line 2 would read `return `" + "x" * 152 + "...`. ",
+    )
+    check(
+        "replace_in_body (the long line refusal still ends with the fallback)",
+        long_line,
+        f"{swap} <p> was not modified. {fallback}",
+    )
+
+    # The error is reported where the parser finds it, which can be past the
+    # edit: the line shown is that one.
+    far = refused(
+        "b.ts",
+        "function f() {\n  return 1;\n}\n",
+        lambda a: a.replace_in_body("f", "return 1;", "if (x) {"),
+    )
+    check(
+        "replace_in_body (error at the last line: that line)",
+        far,
+        "line 3, column 2 (missing '}'); line 3 would read `}`. ",
+    )
+    # A line that would be blank, or is not there, is not shown, but the
+    # advice still follows (a refusal at the end of the file has no line).
+    shown = Applier._line_as_it_would_read
+    check("echo: a blank line is not shown", str(shown(b"a\n  \nb\n", 2)), "None")
+    check("echo: a line past the end is not shown", str(shown(b"a\nb\n", 4)), "None")
+    check("echo: no line is not shown", str(shown(b"a\n", None)), "None")
+    check("echo: the empty last line is not shown", str(shown(b"a\n", 2)), "None")
+    check(
+        "echo: the line is stripped", str(shown(b"a\n\t x = 1; \t\nb\n", 2)), "x = 1;"
+    )
+    check("echo: non-ASCII is whole", str(shown("é\nñ = 'ü'\n".encode(), 2)), "ñ = 'ü'")
+    check(
+        "echo: exactly 160 characters is kept",
+        str(shown(b"x" * 160 + b"\n", 1) == "x" * 160),
+        "True",
+    )
+
+    # Every other tool keeps the refusal it had.
+    result = refused(
+        "b.ts",
+        "function f() {\n  return 1;\n}\n",
+        lambda a: a.replace_function_body("f", "  return 1 +;"),
+    )
+    check(
+        "replace_function_body (broken code: refusal as before)",
+        result,
+        "REFUSED: Edit refused: the result would have a syntax error at line 2, "
+        "column 13 (missing 'identifier'). <p> was not modified. If you are sure",
+    )
+    result = refused(
+        "b.ts",
+        "const a = 1;\n",
+        lambda a: a.add_top_level("function g( {"),
+    )
+    check(
+        "add_top_level (broken code: refusal as before)",
+        result,
+        "line 3, column 1 (cannot parse 'function g( {'). <p> was not modified. If you are sure",
+    )
+    check(
+        "add_top_level (broken code: no 'would read' hint)",
+        "would read" if "would read" in result else "no hint",
+        "no hint",
     )
 
 
@@ -6791,6 +7433,299 @@ def test_feedback_yaml_values():
         ),
         "the result would repeat the key 'a' in m[]",
     )
+
+
+def test_feedback_ts_import_types():
+    print(
+        "\n═══ TypeScript calls with an import() type argument; .mts and .cts files ═══"
+    )
+
+    # tree-sitter-typescript 0.23.2 parses f<typeof import("a")>() as a
+    # comparison (upstream issue #367), so such a call made every edit to its
+    # file be refused. The parse copy has the import(...) masked, the file
+    # and all node text stay as they are. .mts and .cts are TypeScript.
+    src = 'import { vi } from "vitest";\n\nfunction one() {\n  return 1;\n}\n'
+    mock = (
+        'vi.mock("./api", async (original) => ({ ...await original<typeof '
+        'import("./api")>() }));'
+    )
+    for name in ("t_iti.ts", "t_iti.test.ts", "t_iti.tsx", "t_iti.mts", "t_iti.cts"):
+        _exact(
+            f"add_top_level of the vi.mock snippet in {name}",
+            _edit_result(name, src, lambda a: a.add_top_level(mock)),
+            src + "\n" + mock + "\n",
+        )
+    _exact(
+        "add_top_level of the vi.mock snippet in a .d.mts file",
+        _edit_result("t_iti.d.mts", src, lambda a: a.add_top_level(mock)),
+        src + "\n" + mock + "\n",
+    )
+
+    # Each form that the grammar misreads as a comparison.
+    forms = [
+        'f<typeof import("a")>();',
+        'f<import("a")>();',
+        'f<import("a").B>();',
+        'f<typeof import("a")[]>();',
+        'f<typeof import("a")>(...a);',
+        "async function g() {\n  await f<typeof import('m')>();\n}",
+        'f<(typeof import("a"))>();',
+        'f<typeof import("a"), B>();',
+        'f<  typeof   import( "a" )>();',
+        'f<typeof import("a")>`x`;',
+        'const r = f<typeof import("a")>();',
+        'x.y.f<typeof import("a")>(1, 2).then(() => 0);',
+        'f<import("./é-ü.js")>();',
+    ]
+    for form in forms:
+        for name in ("t_iti.ts", "t_iti.tsx"):
+            _exact(
+                f"add_top_level {form!r} in {name}",
+                _edit_result(name, src, lambda a, form=form: a.add_top_level(form)),
+                src + "\n" + form + "\n",
+            )
+    # The same calls already in a file: edits elsewhere in it work.
+    many = "\n".join(forms) + "\n\nfunction one() {\n  return 1;\n}\n"
+    for name in ("t_iti.ts", "t_iti.tsx", "t_iti.mts"):
+        _exact(
+            f"replace_in_body next to every form in {name}",
+            _edit_result(
+                name, many, lambda a: a.replace_in_body("one", "return 1;", "return 2;")
+            ),
+            many.replace("return 1;", "return 2;"),
+        )
+
+    # replace_in_body inside a function that has such a call.
+    fn = 'function g() {\n  const x = f<typeof import("a")>();\n  return x;\n}\n'
+    _exact(
+        "replace_in_body after the call",
+        _edit_result(
+            "t_iti.ts",
+            fn,
+            lambda a: a.replace_in_body("g", "return x;", "return x + 1;"),
+        ),
+        fn.replace("return x;", "return x + 1;"),
+    )
+    _exact(
+        "replace_in_body inside the call",
+        _edit_result(
+            "t_iti.ts",
+            fn,
+            lambda a: a.replace_in_body("g", 'import("a")', 'import("b")'),
+        ),
+        fn.replace('import("a")', 'import("b")'),
+    )
+    _exact(
+        "insert_in_body before the call",
+        _edit_result(
+            "t_iti.ts",
+            fn,
+            lambda a: a.insert_in_body("g", "const y = 1;", at="top"),
+        ),
+        fn.replace("{\n  const x", "{\n  const y = 1;\n  const x"),
+    )
+    _exact(
+        "replace_function of the function that has the call",
+        _edit_result(
+            "t_iti.ts",
+            fn + "\nconst z = 1;\n",
+            lambda a: a.replace_function(
+                "g", 'function g() {\n  return f<import("q")>();\n}'
+            ),
+        ),
+        'function g() {\n  return f<import("q")>();\n}\n\nconst z = 1;\n',
+    )
+
+    # A tagged template with an import type argument, added to a file that
+    # already has a call the mask is needed for, and the other way round.
+    withcall = src + 'f<typeof import("a")>();\n'
+    for tagged in ('f<typeof import("a")>`x`;', 'f<typeof import("a")>\n`x`;'):
+        for name in ("t_iti.ts", "t_iti.tsx"):
+            _exact(
+                f"add_top_level {tagged!r} to a file with a call, {name}",
+                _edit_result(name, withcall, lambda a, t=tagged: a.add_top_level(t)),
+                withcall + "\n" + tagged + "\n",
+            )
+    both = src + 'f<typeof import("a")>`x`;\nf<typeof import("a")>();\n'
+    _exact(
+        "a tagged template and a call in one file: edit elsewhere",
+        _edit_result(
+            "t_iti.ts",
+            both,
+            lambda a: a.replace_in_body("one", "return 1;", "return 2;"),
+        ),
+        both.replace("return 1;", "return 2;"),
+    )
+
+    # A comment end or a template substitution inside the masked text must
+    # not change the tree: the first is still refused (the comment ends at
+    # the first */), the second keeps its reference.
+    _refused(
+        "a comment end inside import(...) in a comment is still refused",
+        _edit_result(
+            "t_iti.ts",
+            "function one() {\n  return 1;\n}\n",
+            lambda a: a.add_top_level('/* <import("*/") */ let z = 1;'),
+        ),
+        "syntax error at line",
+    )
+    tpl = (
+        'function g(x: string) {\n  const s = `<import("${x}")`;\n  return s;\n}\n'
+        "\nconst bad = ;\n"
+    )
+    path = _write_temp("t_iti.ts", tpl)
+    check(
+        "find_references sees x in a template substitution inside import(...)",
+        Applier(path).find_references("x"),
+        "line 2:",
+    )
+    os.remove(path)
+
+    # Reading tools show the real text.
+    path = _write_temp("t_iti.ts", fn + "\nconst z = 1;\n")
+    app = Applier(path)
+    check("read_symbol shows the real import(...)", app.read_symbol("g"), fn.rstrip())
+    outline = app.list_symbols()
+    check("list_symbols lists the function", outline, "function g")
+    check("list_symbols lists the constant", outline, "z")
+    check(
+        "find_references finds the call's callee", app.find_references("f"), "f<typeof"
+    )
+    os.remove(path)
+
+    # A string or comment that has the text stays as it is through an edit.
+    quoted = (
+        "const s = '<import(\"x\")';\n"
+        '// f<typeof import("x")>()\n'
+        'const t = `a<import("y")>()`;\n'
+        'const r = f<typeof import("a")>();\n'
+        "/* g<import('w')>() */\n"
+        "function h() {\n  return 1;\n}\n"
+    )
+    _exact(
+        "a string and a comment with <import(...) stay byte-identical",
+        _edit_result(
+            "t_iti.ts",
+            quoted,
+            lambda a: a.replace_in_body("h", "return 1;", "return 2;"),
+        ),
+        quoted.replace("return 1;", "return 2;"),
+    )
+    plain = quoted.replace('const r = f<typeof import("a")>();\n', "")
+    _exact(
+        "the same without a real call",
+        _edit_result(
+            "t_iti.ts",
+            plain,
+            lambda a: a.replace_in_body("h", "return 1;", "return 2;"),
+        ),
+        plain.replace("return 1;", "return 2;"),
+    )
+    # A comparison with a dynamic import is not a type argument.
+    cmp = 'const c = a < import("x");\nfunction h() {\n  return 1;\n}\n'
+    _exact(
+        "a comparison with import(...) is edited as before",
+        _edit_result(
+            "t_iti.ts", cmp, lambda a: a.replace_in_body("h", "return 1;", "return 2;")
+        ),
+        cmp.replace("return 1;", "return 2;"),
+    )
+
+    # Real syntax errors near such a call are still refused.
+    _refused(
+        "an unclosed call after the import type",
+        _edit_result(
+            "t_iti.ts",
+            fn,
+            lambda a: a.replace_in_body(
+                "g", 'f<typeof import("a")>()', 'f<typeof import("a")>('
+            ),
+        ),
+        "syntax error at line",
+    )
+    _refused(
+        "an unbalanced brace beside the import type",
+        _edit_result(
+            "t_iti.tsx",
+            fn,
+            lambda a: a.replace_in_body("g", "return x;", "return x; }"),
+        ),
+        "syntax error at line",
+    )
+    _refused(
+        "invalid code added after a call with an import type",
+        _edit_result("t_iti.ts", fn, lambda a: a.add_top_level("const = ;")),
+        "syntax error at line 6",
+    )
+    # A file that is already broken is not guarded, as before.
+    _exact(
+        "a file with a real error elsewhere is not guarded",
+        _edit_result(
+            "t_iti.ts",
+            fn + "const = ;\n",
+            lambda a: a.replace_in_body("g", "return x;", "return x + 1;"),
+        ),
+        (fn + "const = ;\n").replace("return x;", "return x + 1;"),
+    )
+
+    # .mts and .cts are parsed as TypeScript (not TSX).
+    mod = (
+        'import { a } from "./a.js";\n\n'
+        "export function add(x: number, y: number): number {\n  return x + y;\n}\n\n"
+        "export interface Shape {\n  area(): number;\n}\n\n"
+        "const k = <T,>(v: T) => v;\n"
+    )
+    for name in ("t_iti.mts", "t_iti.cts"):
+        path = _write_temp(name, mod)
+        app = Applier(path)
+        outline = app.list_symbols()
+        check(f"{name} list_symbols: function", outline, "function add")
+        check(f"{name} list_symbols: interface", outline, "Shape")
+        check(
+            f"{name} read_symbol",
+            app.read_symbol("add"),
+            "export function add(x: number, y: number): number {\n  return x + y;\n}",
+        )
+        os.remove(path)
+        _exact(
+            f"{name} replace_function",
+            _edit_result(
+                name,
+                mod,
+                lambda a: a.replace_function(
+                    "add",
+                    "export function add(x: number, y: number): number {\n  return y + x;\n}",
+                ),
+            ),
+            mod.replace("return x + y;", "return y + x;"),
+        )
+        _exact(
+            f"{name} add_import",
+            _edit_result(
+                name, mod, lambda a: a.add_import('import { b } from "./b.js";')
+            ),
+            mod.replace(
+                'import { a } from "./a.js";\n',
+                'import { a } from "./a.js";\nimport { b } from "./b.js";\n',
+            ),
+        )
+        _exact(
+            f"{name} add_method on an interface",
+            _edit_result(name, mod, lambda a: a.add_method("Shape", "name(): string;")),
+            mod.replace(
+                "  area(): number;\n", "  area(): number;\n  name(): string;\n"
+            ),
+        )
+    # JSX is not TypeScript: .mts and .cts take no JSX, as .ts does.
+    jsx = "const e = <div>x</div>;\n"
+    for name in ("t_iti.mts", "t_iti.ts"):
+        _refused(
+            f"{name} does not parse JSX",
+            _edit_result(
+                name, "const a = 1;\n", lambda a: a.add_top_level(jsx.rstrip())
+            ),
+            "syntax error",
+        )
 
 
 def test_python_literals():
@@ -34624,6 +35559,7 @@ if __name__ == "__main__":
     test_go_grouped_parameters()
     test_byte_order_mark()
     test_feedback_tool_errors()
+    test_feedback_export_signatures()
     test_feedback_argument_names()
     test_feedback_snippet_hints()
     test_lone_surrogate()
@@ -34635,6 +35571,7 @@ if __name__ == "__main__":
     test_listed_targets_everywhere()
     test_listed_data()
     test_feedback_remove_import()
+    test_feedback_partial_statement_hint()
     test_depths_agree()
     test_js_trailing_comments()
     test_find_references_line_order()
@@ -34665,6 +35602,7 @@ if __name__ == "__main__":
     test_final_cpp_method_access()
     test_final_import_groups()
     test_feedback_yaml_values()
+    test_feedback_ts_import_types()
     test_final_import_name_order()
     test_final_import_directives()
     test_final_parameter_order()

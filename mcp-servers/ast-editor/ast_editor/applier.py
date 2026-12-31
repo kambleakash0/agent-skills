@@ -15,7 +15,9 @@ from tree_sitter import Node
 from ast_editor.parser import (
     C_EXTS,
     CPP_EXTS,
+    JS_EXTS,
     JS_FUNCTION_VALUES,
+    TS_EXTS,
     ApplierError,
     Candidate,
     Target,
@@ -309,8 +311,16 @@ def _json_syntax_error(source: bytes) -> ValueError | None:
     return None
 
 
-_JS_EXTS = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx")
+_JS_EXTS = JS_EXTS
 _CONFIG_EXTS = (".json", ".yml", ".yaml", ".toml")
+
+# Comments and the whitespace after them at the start of some JS/TS text. A
+# block comment ends at its first `*/` (unrolled, so a run of comments splits
+# one way only and a failed match does not backtrack); an unterminated one is
+# no match.
+_LEADING_COMMENTS = re.compile(
+    r"(?:(?:/\*[^*]*\*+(?:[^/*][^*]*\*+)*/|//[^\n]*(?:\n|\Z))\s*)*"
+)
 
 # The files whose values (replace_value, add_key, append_to_array) are written
 # without the line breaks around them (_trim_breaks): JSON, TOML, Python and
@@ -1001,7 +1011,7 @@ class Applier:
                 continue
             if ext == ".py":
                 found = re.match(r"(?:async\s+)?def\s+(\w+)", code)
-            elif ext in (".ts", ".tsx"):
+            elif ext in TS_EXTS:
                 found = re.match(_TS_MEMBER_HEAD, code)
             else:
                 found = None
@@ -1023,7 +1033,7 @@ class Applier:
         if name is None:
             return False
         code = line.strip(" \t")
-        if self.parser.ext in (".ts", ".tsx"):
+        if self.parser.ext in TS_EXTS:
             if not previous.rstrip().endswith(";"):
                 return False
             # A decorator of the implementation, after the signatures.
@@ -1287,7 +1297,7 @@ class Applier:
         decorators of a function are part of it.
         """
         parser = self.parser
-        if parser.ext in (".ts", ".tsx"):
+        if parser.ext in TS_EXTS:
             wrappers = ("export_statement", "ambient_declaration")
             signatures = (
                 "function_signature",
@@ -3024,10 +3034,13 @@ class Applier:
         new_source: str,
         kept: tuple[int, int] | None = None,
         block_final: bool = False,
+        cut_hint: str | None = None,
     ) -> None:
         """
         Single exit point for every edit (_save and _write_bytes both end
-        here): normalise line endings, refuse a result that would not parse,
+        here): normalise line endings, refuse a result that would not parse
+        (with `cut_hint`, _check_syntax's advice for an edit that may have
+        cut a statement),
         then write the file in its own newline style (in a file that mixes
         CRLF and LF, each line's own, see _mixed_line_breaks, `kept` being
         what _save or _write_bytes know of the lines the edit left alone),
@@ -3055,7 +3068,7 @@ class Applier:
                     f"U+{ord(new_source[e.start]):04X}, which is not a character and "
                     f"can't be written as UTF-8. {self.filepath} was not modified."
                 ) from e
-            self._check_syntax(data)
+            self._check_syntax(data, cut_hint)
             if self.parser.ext in (".yml", ".yaml"):
                 self._check_yaml_repeats(data)
             elif self.parser.ext == ".toml":
@@ -3257,11 +3270,14 @@ class Applier:
         found.sort(key=lambda r: r[2])
         return found
 
-    def _check_syntax(self, new_bytes: bytes) -> None:
+    def _check_syntax(self, new_bytes: bytes, cut_hint: str | None = None) -> None:
         """
         Raise ApplierError if new_bytes would not parse although the current
         file does. A file that already has syntax errors is not guarded, so
-        edits to broken files are never blocked.
+        edits to broken files are never blocked. `cut_hint`, given by the
+        tools that cut a snippet out of a body (_replace_in_body_bytes), is
+        advice on why that may have happened: the refusal then shows the line
+        of the result the error is on (_line_as_it_would_read) and the advice.
 
         tree-sitter grammars lag behind their languages, so for .py and .json
         the standard library's parser (_stdlib_syntax_error) has the last
@@ -3311,17 +3327,38 @@ class Applier:
             and (stdlib is None or jsonc or stdlib[0] in (None, bad.start_point[0] + 1))
         ):
             problem = self._describe_syntax_error(bad, new_bytes)
+            line = bad.start_point[0] + 1
         else:
             # stdlib is None only for a file that is neither .py nor .json,
             # which also parsed cleanly before, so the branch above took it.
             assert stdlib is not None
             problem = stdlib[1]
+            line = stdlib[0]
+        advice = ""
+        if cut_hint is not None:
+            shown = self._line_as_it_would_read(new_bytes, line)
+            if shown is not None:
+                problem += f"; line {line} would read `{shown}`"
+            advice = f" {cut_hint}"
         raise ApplierError(
-            f"Edit refused: the result would have a syntax error at {problem}. "
-            f"{self.filepath} was not modified. If you are sure the code is "
+            f"Edit refused: the result would have a syntax error at {problem}."
+            f"{advice} {self.filepath} was not modified. If you are sure the code is "
             "valid (the parser may not support very new or macro-heavy syntax), "
             "make this edit with your normal edit tool."
         )
+
+    @staticmethod
+    def _line_as_it_would_read(data: bytes, line: int | None) -> str | None:
+        """The 1-based `line` of data on its own, stripped and cut to 160
+        characters, for a refusal to show; None when there is no such line
+        or it is blank."""
+        lines = data.split(b"\n")
+        if line is None or not 1 <= line <= len(lines):
+            return None
+        text = lines[line - 1].decode("utf-8", "replace").strip()
+        if not text:
+            return None
+        return text[:160] + "..." if len(text) > 160 else text
 
     def _stdlib_syntax_error(self, data: bytes) -> tuple[int | None, str] | None:
         """
@@ -3375,7 +3412,7 @@ class Applier:
                 "import_from_statement",
                 "future_import_statement",
             )
-        if ext in (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"):
+        if ext in _JS_EXTS:
             return ("import_statement",)
         if ext in (".c", ".h", ".cpp", ".cc", ".cxx", ".hpp", ".hxx", ".hh"):
             return ("preproc_include",)
@@ -4228,13 +4265,15 @@ class Applier:
         new_bytes: bytes,
         span: tuple[int, int] | None = None,
         block_final: bool = False,
+        cut_hint: str | None = None,
     ) -> None:
         """Write new LF source bytes to disk (via _write_text) and refresh
         parser state. `span`, when given, is the bytes [start, end) of the
         file that the edit replaced, all else being as it was: the lines
         before the one `start` is on, and those after the one `end` is on
         (from that one when it starts at `end` and stays whole), are left
-        alone (_mixed_line_breaks). `block_final` is _write_text's."""
+        alone (_mixed_line_breaks). `block_final` and `cut_hint` are
+        _write_text's."""
         kept = None
         if span is not None:
             src = self.parser.source_bytes
@@ -4247,7 +4286,7 @@ class Applier:
                 == b"\n"
             )
             kept = (src.count(b"\n", 0, start), tail if whole else max(tail - 1, 0))
-        self._write_text(new_bytes.decode("utf-8"), kept, block_final)
+        self._write_text(new_bytes.decode("utf-8"), kept, block_final, cut_hint)
 
     def _indent_unit(self, default: str) -> str:
         """
@@ -5359,7 +5398,7 @@ class Applier:
                 )
             return self.delete_dict_entry(".".join(parts[:-1]), parts[-1])
 
-        if ext in (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"):
+        if ext in _JS_EXTS:
             return self._delete_key_js(target)
 
         if ext not in (".json", ".yml", ".yaml", ".toml"):
@@ -5851,7 +5890,7 @@ class Applier:
             "enum_declaration": "an enum",
             "type_alias_declaration": "a type alias",
         }
-        if self.parser.ext in (".ts", ".tsx") and node.type in kinds:
+        if self.parser.ext in TS_EXTS and node.type in kinds:
             raise ApplierError(
                 f"'{class_target}' is {kinds[node.type]}, not a class or interface, "
                 "so add_method and add_field cannot add to it; rewrite it with "
@@ -6624,6 +6663,12 @@ class Applier:
         when it is indented or when one of them is indented less than the
         definition, and are otherwise taken as written.
 
+        A JS/TS symbol that is exported keeps its `export` (or `export
+        default`): new_signature may repeat it, which is dropped
+        (_without_own_export), and one that starts with the other form is
+        refused. The signature of one that is not exported may start with
+        `export`, which then exports it.
+
         Decorators (Python, JS/TS) and Java annotations are preserved when
         new_signature has none; if it includes its own, those replace them.
         So is a C++ template's `template <...>` header: a new_signature that
@@ -6711,6 +6756,7 @@ class Applier:
                 for line in sig_lines[1:]
             ]
         new_signature = "\n".join(sig_lines).rstrip()
+        new_signature = self._without_own_export(target, func_node, new_signature)
         if body is None:
             # The `;` after a bodiless declaration stays in the file.
             new_signature = new_signature.removesuffix(";").rstrip()
@@ -6728,7 +6774,11 @@ class Applier:
             # A JS/TS function bound to a name: `const f = (x) =>`, as
             # read_symbol(depth="signature") gives it, replaces the
             # declaration's head too; `(x) =>` only the function's own.
-            if re.match(r"(const|let|var)\b", new_signature):
+            # A comment ahead of `const` (left there by a dropped `export`)
+            # does not hide it.
+            lead = _LEADING_COMMENTS.match(new_signature)
+            assert lead is not None  # the pattern can match nothing
+            if re.match(r"(const|let|var)\b", new_signature[lead.end() :]):
                 replace_from = node.start_byte
         elif node.type == "decorated_definition":
             if new_signature.startswith("@"):
@@ -6778,6 +6828,52 @@ class Applier:
         )
         self._write_bytes(new_bytes)
         return "Update successful"
+
+    def _without_own_export(self, target: str, func_node, signature: str) -> str:
+        """
+        For replace_signature: `signature` without the leading `export` (or
+        `export default`) that repeats how the JS/TS symbol is exported
+        already, as the statement around func_node has it. That keyword is
+        no part of the signature (_signature_head) but sits before the span
+        replaced, so a copy would put a second one in the file. A symbol
+        that is not exported keeps the signature as it is (a leading
+        `export` then exports it), and so does a signature that does not
+        start with the keyword; one that starts with the other form (`export
+        default` for an `export` symbol, or the reverse) is refused.
+        """
+        if self.parser.ext not in _JS_EXTS:
+            return signature
+        keyword = re.match(r"export(?![\w$])\s*", signature)
+        if keyword is None:
+            return signature
+        wrapper = func_node.parent
+        # The `declare` of `export declare function` and the `const` a
+        # function is bound to sit between the statement and func_node.
+        while wrapper is not None and wrapper.type in (
+            "ambient_declaration",
+            "lexical_declaration",
+            "variable_declaration",
+            "variable_declarator",
+        ):
+            wrapper = wrapper.parent
+        if wrapper is None or wrapper.type != "export_statement":
+            return signature
+        rest = signature[keyword.end() :]
+        # A comment may sit between `export` and `default`; it goes with them.
+        lead = _LEADING_COMMENTS.match(rest)
+        assert lead is not None  # the pattern can match nothing
+        default = re.compile(r"default(?![\w$])\s*").match(rest, lead.end())
+        form = (
+            "export default"
+            if any(c.type == "default" for c in wrapper.children)
+            else "export"
+        )
+        if (default is not None) != (form == "export default"):
+            raise ApplierError(
+                f"'{target}' is exported with `{form}`: a new signature may repeat that "
+                "or leave it out; to change how it is exported, use replace_function"
+            )
+        return rest[default.end() :] if default is not None else rest
 
     def _signature_has_annotations(self, signature: str) -> bool:
         """
@@ -8052,7 +8148,18 @@ class Applier:
         new_bytes = source_bytes[:start] + text.encode("utf-8") + source_bytes[end:]
         if self._is_endless_expression(body_node):
             self._keep_endless_end(body_node.parent, new_bytes, target)
-        self._write_bytes(new_bytes, (start, end))
+        if new_snippet:
+            cut_hint = (
+                "old_snippet may start or end inside a statement, or new_snippet "
+                "may be incomplete code: replace whole statements or lines."
+            )
+        else:
+            cut_hint = (
+                "The snippet may start or end inside a statement: delete whole "
+                "statements or lines, or use replace_in_body with the text that "
+                "should stay."
+            )
+        self._write_bytes(new_bytes, (start, end), cut_hint=cut_hint)
         return "Update successful"
 
     def _keep_endless_end(self, method, new_bytes: bytes, target: str) -> None:
@@ -9817,7 +9924,7 @@ class Applier:
         ext = self.parser.ext
         if ext == ".py":
             return self._add_import_name_python(module, name)
-        if ext in (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"):
+        if ext in _JS_EXTS:
             return self._add_import_name_js(module, name)
         raise ApplierError(
             f"add_import_name is supported for Python and JS/TS, not {ext}"
@@ -9990,7 +10097,7 @@ class Applier:
         ext = self.parser.ext
         if ext == ".py":
             return self._remove_import_name_python(module, name)
-        if ext in (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"):
+        if ext in _JS_EXTS:
             return self._remove_import_name_js(module, name)
         raise ApplierError(
             f"remove_import_name is supported for Python and JS/TS, not {ext}"
@@ -11019,7 +11126,7 @@ class Applier:
     def _comment_prefixes(self) -> tuple[str, ...]:
         if self.parser.ext == ".py":
             return ("#",)
-        if self.parser.ext in (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"):
+        if self.parser.ext in _JS_EXTS:
             return ("//",)
         if self.parser.ext in (
             ".c",
@@ -12164,12 +12271,7 @@ class Applier:
     def _supports_block_comments(self) -> bool:
         """Languages that support C-style /* ... */ block comments."""
         return self.parser.ext in (
-            ".js",
-            ".jsx",
-            ".ts",
-            ".tsx",
-            ".mjs",
-            ".cjs",
+            *_JS_EXTS,
             ".c",
             ".h",
             ".cpp",

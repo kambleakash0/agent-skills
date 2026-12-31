@@ -21,7 +21,10 @@ CPP_EXTS = (".cpp", ".cc", ".cxx", ".hpp", ".hxx", ".hh")
 
 RUBY_EXTS = (".rb",)
 GO_EXTS = (".go",)
-JS_EXTS = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx")
+# TypeScript files: .mts and .cts (ES module and CommonJS TypeScript) are
+# parsed as .ts. Only .tsx has JSX.
+TS_EXTS = (".ts", ".tsx", ".mts", ".cts")
+JS_EXTS = (".js", ".jsx", ".mjs", ".cjs", *TS_EXTS)
 
 # The anonymous value of `export default function () {}` / `export default
 # class {}`, named `default`, counts as this kind of declaration.
@@ -500,6 +503,44 @@ def mask_json_trailing_commas(data: bytes) -> bytes:
     return bytes(masked)
 
 
+# An import("...") type that is, or starts, the first type argument of a call
+# (`f<typeof import("a")>()`, `f<import("a").B>()`, `f<(typeof import("a"))>()`):
+# group 1 is the import("...") text. The string is on one line, and only
+# blanks and tabs are inside the match, so that masking it keeps every line
+# break where it is. Each repeat ends at its own delimiter (`(`, `import`),
+# so a long line of `<`, `(` or blanks is read in linear time. The string
+# has no backslash, `*/` or `${`: masking those would change where a comment
+# or a template substitution that holds this text ends. A hit whose type
+# argument list is followed by a template (a tagged template, f<T>`x`) is
+# left alone: the grammar reads that only with the real text.
+_TS_IMPORT_TYPE_ARGUMENT = re.compile(
+    rb"<\s*(?:\(\s*)*(?:typeof\s+)?"
+    rb"(import[ \t]*\([ \t]*"
+    rb"(?:\"(?:(?!\*/|\$\{)[^\"\\\n])*\"|'(?:(?!\*/|\$\{)[^'\\\n])*')"
+    rb"[ \t]*\))"
+    rb"(?![\s.\w\[\]()]*>\s*`)"
+)
+
+
+def mask_ts_import_type_arguments(data: bytes) -> bytes:
+    """Return TypeScript source with each import("...") that starts the first
+    type argument of a call turned into underscores, one per byte. The
+    grammar (tree-sitter-typescript 0.23.2, upstream issue #367) reads
+    f<typeof import("a")>() as the comparison f < import("a") > (), a syntax
+    error, while an identifier there gives the call. It is as long as the
+    original, so a tree built from the masked copy has every node where it is
+    in the real source (node text is always read from the real bytes). Delete
+    this once a release of the grammar fixes that issue."""
+    return _TS_IMPORT_TYPE_ARGUMENT.sub(
+        lambda m: (
+            data[m.start() : m.start(1)]
+            + b"_" * len(m.group(1))
+            + data[m.end(1) : m.end()]
+        ),
+        data,
+    )
+
+
 # A backslash escape in a double-quoted key or path segment: \uXXXX,
 # \UXXXXXXXX, \xHH or a single character.
 _KEY_ESCAPE = re.compile(
@@ -620,12 +661,12 @@ class TreeSitterParser:
             self.language = Language(tree_sitter_python.language())
         elif self.ext in (".js", ".jsx", ".mjs", ".cjs"):
             self.language = Language(tree_sitter_javascript.language())
-        elif self.ext == ".ts":
-            self.language = Language(tree_sitter_typescript.language_typescript())
         elif self.ext == ".tsx":
             # The plain TypeScript grammar rejects JSX, which would make
             # the save-time syntax check refuse valid .tsx edits.
             self.language = Language(tree_sitter_typescript.language_tsx())
+        elif self.ext in TS_EXTS:
+            self.language = Language(tree_sitter_typescript.language_typescript())
         elif self.ext == ".json":
             self.language = Language(tree_sitter_json.language())
         elif self.ext in (".yml", ".yaml"):
@@ -703,12 +744,21 @@ class TreeSitterParser:
         edited version of it for the save-time syntax check. JSON is parsed
         from a copy with its exponent signs masked (mask_json_exponents) and,
         when the file itself has trailing commas (json_trailing_commas), its
-        trailing commas (mask_json_trailing_commas)."""
+        trailing commas (mask_json_trailing_commas). A TypeScript file that
+        has a syntax error is parsed again with the import("...") type
+        arguments of calls masked (mask_ts_import_type_arguments) and that
+        tree is used: it is the one without the false error, and the one with
+        the real error where there is one."""
         if self.ext == ".json":
             data = mask_json_exponents(data)
             if self.json_trailing_commas:
                 data = mask_json_trailing_commas(data)
-        return self.parser.parse(data)
+        tree = self.parser.parse(data)
+        if self.ext in TS_EXTS and tree.root_node.has_error and b"import" in data:
+            masked = mask_ts_import_type_arguments(data)
+            if masked != data:
+                return self.parser.parse(masked)
+        return tree
 
     def target_types(self) -> tuple[list[str], list[str], list[str]]:
         """The node types that a source-file target finds in this language,
@@ -722,7 +772,7 @@ class TreeSitterParser:
                 ["function_definition", "decorated_definition"],
                 ["expression_statement"],
             )
-        if ext in (".ts", ".tsx"):
+        if ext in TS_EXTS:
             return (
                 [
                     "class_declaration",
@@ -844,7 +894,7 @@ class TreeSitterParser:
             keywords = ("struct", "union", "enum") + (
                 ("class",) if self.ext in CPP_EXTS else ()
             )
-        elif self.ext in (".ts", ".tsx"):
+        elif self.ext in TS_EXTS:
             keywords = ("type", "interface")
         keyword = None
         head = target.split(None, 1)
@@ -1092,7 +1142,7 @@ class TreeSitterParser:
         twice), and in TS a namespace merged with the class, function or enum
         of its name. Else [found].
         """
-        if self.ext not in CPP_EXTS + (".ts", ".tsx"):
+        if self.ext not in CPP_EXTS + TS_EXTS:
             return [found]
         scope = self._scope(found)
         if scope is None:
@@ -1359,7 +1409,7 @@ class TreeSitterParser:
         function declared without a body (`declare function f(): void;`)
         and a Python @overload stub (python_overload).
         """
-        if self.ext in (".ts", ".tsx"):
+        if self.ext in TS_EXTS:
             if node.type in NAMESPACES:
                 return 1
             return 2 if node.type == "function_signature" else 0
@@ -1565,7 +1615,7 @@ class TreeSitterParser:
                 and parent.child_by_field_name("type") == node
             ):
                 unit = parent
-        elif self.ext in (".ts", ".tsx"):
+        elif self.ext in TS_EXTS:
             keyword = _TS_TYPE_KEYWORDS.get(node.type)
         function, params, key, qualifiers = False, None, None, ""
         if c_family and (
