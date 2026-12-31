@@ -2,6 +2,7 @@ import ast
 import bisect
 import difflib
 import functools
+import itertools
 import json
 import os
 import re
@@ -14,7 +15,6 @@ from tree_sitter import Node
 from ast_editor.parser import (
     C_EXTS,
     CPP_EXTS,
-    DEFAULT_EXPORT_KINDS,
     JS_FUNCTION_VALUES,
     ApplierError,
     Candidate,
@@ -549,7 +549,7 @@ def _sorted_index(keys: list[tuple[Any, ...]], new: tuple[Any, ...]) -> int | No
     none does); None when they follow none."""
     for order, key in enumerate(new):
         column = [k[order] for k in keys]
-        if all(a <= b for a, b in zip(column, column[1:])):
+        if all(a <= b for a, b in itertools.pairwise(column)):
             return next((i for i, k in enumerate(column) if k > key), len(column))
     return None
 
@@ -726,9 +726,7 @@ class Applier:
             # Python parses only from column 0, and where a string ends does
             # not depend on how its lines are indented.
             old = self._get_indent(lines[0])
-            lines = [
-                line[len(old) :] if line.startswith(old) else line for line in lines
-            ]
+            lines = [line.removeprefix(old) for line in lines]
         root = self.parser.parse("\n".join(lines).encode("utf-8")).root_node
         literals, openers, documents, stack = [], [], [], [root]
         while stack:
@@ -1115,9 +1113,10 @@ class Applier:
         preprocessor line or a line a macro continues on, or a label
         (`retry:`)."""
         code = lines[row].lstrip(" \t")
-        if self.parser.ext in (".py", ".rb") or self.parser.ext in C_EXTS + CPP_EXTS:
-            if code.startswith("#"):
-                return True
+        if (
+            self.parser.ext in (".py", ".rb") or self.parser.ext in C_EXTS + CPP_EXTS
+        ) and code.startswith("#"):
+            return True
         if root is None:
             return False
         column = len(lines[row][: len(lines[row]) - len(code)].encode("utf-8"))
@@ -1743,9 +1742,7 @@ class Applier:
             return False
         if self.parser.ext == ".py":
             old = self._get_indent(lines[0])
-            lines = [
-                line[len(old) :] if line.startswith(old) else line for line in lines
-            ]
+            lines = [line.removeprefix(old) for line in lines]
         row = rows[-1]
         column = len(lines[row].rstrip().encode("utf-8")) - 1
         root = self.parser.parse("\n".join(lines).encode("utf-8")).root_node
@@ -1796,8 +1793,7 @@ class Applier:
         if lines:
             if self._get_indent(lines[0]) != indent:
                 lines = self._reindent(lines, indent)
-            if lines[0].startswith(indent):
-                lines[0] = lines[0][len(indent) :]
+            lines[0] = lines[0].removeprefix(indent)
         text = "\n".join(lines).rstrip(" \t").encode("utf-8")
         src = self.parser.source_bytes
         end = self._code_end(last)
@@ -5264,9 +5260,12 @@ class Applier:
             parts = [key]
         out = []
         for part in parts:
-            if len(part) >= 2 and part[0] == part[-1] and part[0] in "\"'":
-                out.append(part)
-            elif re.fullmatch(r"[A-Za-z0-9_-]+", part):
+            if (
+                len(part) >= 2
+                and part[0] == part[-1]
+                and part[0] in "\"'"
+                or re.fullmatch(r"[A-Za-z0-9_-]+", part)
+            ):
                 out.append(part)
             else:
                 # json.dumps escapes everything TOML requires except DEL.
@@ -6364,9 +6363,7 @@ class Applier:
             return {}
         if ext == ".py":
             old = self._get_indent(lines[0])
-            lines = [
-                line[len(old) :] if line.startswith(old) else line for line in lines
-            ]
+            lines = [line.removeprefix(old) for line in lines]
         root = self.parser.parse("\n".join(lines).encode("utf-8")).root_node
         # One walk down the tree (a node's parent is slow to get): the
         # comments over several lines, and the brackets as (the byte after
@@ -6517,7 +6514,7 @@ class Applier:
             return 0
         code = [m for m in members if not self._is_aside(m)]
         stacked = False
-        for prev, cur in zip(code, code[1:]):
+        for prev, cur in itertools.pairwise(code):
             if not self._is_method(cur, method_types):
                 continue
             first = self._symbol_span(cur)[0]
@@ -6782,7 +6779,7 @@ class Applier:
         ext = self.parser.ext
         if ext != ".java" and ext not in _JS_EXTS:
             return False
-        stub = f"class __Signature__ {{\n{signature}\n{{}}\n}}\n".encode("utf-8")
+        stub = f"class __Signature__ {{\n{signature}\n{{}}\n}}\n".encode()
         stack = [self.parser.parser.parse(stub).root_node]
         while stack:
             node = stack.pop()
@@ -7883,7 +7880,7 @@ class Applier:
         Raises if the snippet is not found, or if it matches more than one
         place (include more context to disambiguate).
         """
-        func_node, body = self._get_function_body_node(target)
+        _func_node, body = self._get_function_body_node(target)
         return self._replace_in_body_bytes(body, old_snippet, new_snippet, target)
 
     def delete_in_body(self, target: str, snippet: str) -> str:
@@ -7893,7 +7890,7 @@ class Applier:
         Scoped to the target's body. Raises if not found or if the snippet
         matches more than one place -- include more context to disambiguate.
         """
-        func_node, body = self._get_function_body_node(target)
+        _func_node, body = self._get_function_body_node(target)
         return self._replace_in_body_bytes(body, snippet, "", target)
 
     def insert_in_body(
@@ -7934,7 +7931,7 @@ class Applier:
                 f"insert_in_body: `at` must be 'top' or 'bottom', got '{at_val}'"
             )
 
-        func_node, body = self._get_function_body_node(target)
+        _func_node, body = self._get_function_body_node(target)
         anchor = after_val if after_val is not None else before_val
         place = "after" if after_val is not None else "before"
         return self._insert_in_body_bytes(body, anchor, new_snippet, place, target)
@@ -9122,9 +9119,7 @@ class Applier:
             lines = item
             if self.parser.ext == ".py":
                 old = self._get_indent(lines[0])
-                lines = [
-                    line[len(old) :] if line.startswith(old) else line for line in lines
-                ]
+                lines = [line.removeprefix(old) for line in lines]
             rows, stack = (
                 set(),
                 [self.parser.parse("\n".join(lines).encode("utf-8")).root_node],
@@ -9647,7 +9642,7 @@ class Applier:
             return text, (_name_type(text), _natural(text.lower()), text)
 
         if self.parser.ext == ".py":
-            data = f"from m import {name}\n".encode("utf-8")
+            data = f"from m import {name}\n".encode()
             statement = next(
                 iter(self.parser.parse(data).root_node.named_children), None
             )
@@ -9655,7 +9650,7 @@ class Applier:
             if statement is not None and statement.type == "import_from_statement":
                 new = statement.children_by_field_name("name")
         else:
-            data = f'import {{ {name} }} from "m";\n'.encode("utf-8")
+            data = f'import {{ {name} }} from "m";\n'.encode()
             clause = self._find_js_named_imports_clause(
                 self.parser.parse(data).root_node
             )
@@ -10061,7 +10056,7 @@ class Applier:
             # `...`, which stays on it (`int a, int b...`).
             new_bytes = (
                 source_bytes[:ellipsis]
-                + f", {parameter}".encode("utf-8")
+                + f", {parameter}".encode()
                 + source_bytes[ellipsis:]
             )
         elif void is not None:
@@ -10080,7 +10075,7 @@ class Applier:
             )
             new_bytes = (
                 source_bytes[: params.start_byte]
-                + f"({pair})".encode("utf-8")
+                + f"({pair})".encode()
                 + source_bytes[params.end_byte :]
             )
         elif existing:
@@ -10158,7 +10153,7 @@ class Applier:
                 if c.end_point[0] + 1 < at.start_point[0]:
                     break
                 at = c
-            text = f"{parameter},\n{indent}".encode("utf-8")
+            text = f"{parameter},\n{indent}".encode()
             return src[: at.start_byte] + text + src[at.start_byte :]
 
         last = existing[-1]
@@ -10222,7 +10217,7 @@ class Applier:
         indent = opener_line[: len(opener_line) - len(opener_line.lstrip(" \t"))] + unit
         comma = "," if self._trailing_parameter_comma(params) else ""
         close_line = src.rfind(b"\n", 0, close_paren.start_byte) + 1
-        line = f"\n{indent}{parameter}{comma}\n".encode("utf-8")
+        line = f"\n{indent}{parameter}{comma}\n".encode()
         return src[: after.end_byte] + line + src[close_line:]
 
     def _trailing_parameter_comma(self, params) -> bool:
@@ -10411,7 +10406,7 @@ class Applier:
         """
         before = len(existing)
         if self.parser.ext == ".rb":
-            data = f"def _({parameter})\nend\n".encode("utf-8")
+            data = f"def _({parameter})\nend\n".encode()
             root = self.parser.parse(data).root_node
             method = root.named_children[0] if root.named_children else None
             params = (
@@ -11139,13 +11134,14 @@ class Applier:
         """
         if depth == "full":
             node = self.parser.find_node_by_name(target)
-            if not node and self.parser.ext in (".yml", ".yaml"):
-                # A key written with no value (`key:`) reads as no text.
-                if (
-                    self.parser.find_yaml_pair(self.parser.tree.root_node, target)
-                    is not None
-                ):
-                    return ""
+            # A YAML key written with no value (`key:`) reads as no text.
+            if (
+                not node
+                and self.parser.ext in (".yml", ".yaml")
+                and self.parser.find_yaml_pair(self.parser.tree.root_node, target)
+                is not None
+            ):
+                return ""
             if not node:
                 raise ApplierError(f"Target '{target}' not found in {self.filepath}")
             # What replace_function and delete_symbol take, and the `;` that
@@ -11188,9 +11184,12 @@ class Applier:
         for child in self.parser.tree.root_node.named_children:
             if child.type not in valid_types:
                 continue
-            if self.parser.ext in (".rb",) and child.type == "call":
-                if not self._is_ruby_require_call(child):
-                    continue
+            if (
+                self.parser.ext in (".rb",)
+                and child.type == "call"
+                and not self._is_ruby_require_call(child)
+            ):
+                continue
             import_lines.append(self.parser.node_text(child))
 
         if not import_lines:
@@ -11497,9 +11496,7 @@ class Applier:
         src = self.parser.source_bytes
         prefix = src[src.rfind(b"\n", 0, start_byte) + 1 : start_byte].decode("utf-8")
         lines = ((prefix if not prefix.strip() else indent) + text).split("\n")
-        return "\n".join(
-            line[len(base) :] if line.startswith(base) else line for line in lines
-        )
+        return "\n".join(line.removeprefix(base) for line in lines)
 
     def _read_interface_go(self, node, inner) -> str:
         """Go-specific: struct/interface definition + all receiver method signatures."""
